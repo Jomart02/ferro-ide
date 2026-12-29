@@ -434,4 +434,48 @@ fn main() -> ! {
             ),
         ],
     },
+    ProjectTemplate {
+        id: "rust-rpi-linux-sbc",
+        name: "Rust — Raspberry Pi 3/4/5/Zero (Linux GPIO)",
+        language: ProjectLanguage::Rust,
+        default_board_id: "rpi-sbc-4-5",
+        main_file_name: "src/main.rs",
+        files: &[
+            (
+                "Cargo.toml",
+                r#"[package]
+name = "ferro-rpi-linux"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rppal = "0.19"
+"#,
+            ),
+            (
+                "src/main.rs",
+                r#"use rppal::gpio::Gpio;
+use std::error::Error;
+use std::thread;
+use std::time::Duration;
+
+const GPIO_LED: u8 = 17; // Physical pin 11 on Raspberry Pi 40-pin header
+
+fn main() -> Result<(), Box<dyn Error>> {
+    println!("FerroIDE Raspberry Pi Linux Rust app started!");
+    let mut pin = Gpio::new()?.get(GPIO_LED)?.into_output();
+    for tick in 1..=20 {
+        pin.set_high();
+        println!("[Tick {tick}] GPIO{GPIO_LED} HIGH");
+        thread::sleep(Duration::from_millis(500));
+        pin.set_low();
+        println!("[Tick {tick}] GPIO{GPIO_LED} LOW");
+        thread::sleep(Duration::from_millis(500));
+    }
+    Ok(())
+}
+"#,
+            ),
+        ],
+    },
 ];
