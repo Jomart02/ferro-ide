@@ -5,6 +5,10 @@ use crate::editor_ops::{
 };
 use crate::highlight::highlight_code;
 use crate::icons::{brand_logo, icon_button, icon_button_sized, rail_button, Icon};
+use crate::intellisense::{
+    apply_completion, collect_completions, extract_signature_hint, show_completion_popup,
+    IntelliSenseState,
+};
 use crate::pinout_ui::{show_pinout_viewer, PinoutBoard};
 use crate::plotter_ui::show_serial_plotter;
 use crate::settings_ui::{show_settings_view, SettingsDialogState, SettingsPage};
@@ -23,7 +27,7 @@ use ferro_core::{
     spawn_update_arduino_lib_index, ActionId, AnsiColor, AppSettings, BoardFamily, BuildRequest,
     CompilerDiagnostic, DetectedDevice, DeviceConfidence, DeviceConnection, DeviceScanner,
     DiagnosticParser, DiagnosticSeverity, EmbeddedTerminal, ExtensionRegistry, IdeCommand,
-    IdeLiveState, LanguagePreference, LineEnding, LspClient, LspCompletionItem, LspEvent,
+    IdeLiveState, LanguagePreference, LineEnding, LspClient, LspEvent,
     McpBridgeServer, OpenTabSummary, PackageItem, PlotterBuffer, ProjectLanguage, RunnerEvent,
     RustZipImportOutcome, SerialDirection, SerialMonitor, SerialSnapshotLine, TaskRunner, ToolKind,
     ToolchainInstallAction, ToolchainReport, ToolchainScanner, UiLanguage,
@@ -150,11 +154,10 @@ pub struct FerroApp {
     lib_search_rx: Option<mpsc::Receiver<PackageSearchResult>>,
     lib_loading: bool,
 
-    // LSP & Pinout
+    // LSP, IntelliSense & Pinout
     lsp_client: Option<LspClient>,
     lsp_status: String,
-    lsp_completions: Vec<LspCompletionItem>,
-    show_completions: bool,
+    intellisense: IntelliSenseState,
     pinout_board: PinoutBoard,
 
     // Remote / Debug
@@ -291,8 +294,7 @@ impl FerroApp {
             lib_loading: false,
             lsp_client: None,
             lsp_status: "LSP".to_string(),
-            lsp_completions: Vec::new(),
-            show_completions: false,
+            intellisense: IntelliSenseState::default(),
             pinout_board: PinoutBoard::ArduinoUno,
             probe_chip: "RP2040".to_string(),
             show_command_palette: false,
@@ -893,8 +895,10 @@ impl FerroApp {
                     self.diagnostics.extend(items);
                 }
                 LspEvent::Completions(items) => {
-                    self.lsp_completions = items;
-                    self.show_completions = !self.lsp_completions.is_empty();
+                    self.intellisense.lsp_items = items;
+                    if self.intellisense.open || self.intellisense.last_trigger_char.is_some() {
+                        self.refresh_intellisense(true, false);
+                    }
                 }
                 LspEvent::Log(msg) => self.push_build_log(true, false, format!("[LSP] {}", msg)),
             }
@@ -936,17 +940,154 @@ impl FerroApp {
 
     fn request_lsp_completions(&mut self) {
         self.ensure_lsp_for_active_tab();
-        let Some(tab) = self.tabs.get(self.active_tab) else {
+        self.refresh_intellisense(true, true);
+    }
+
+    fn collect_project_crate_names(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let Some(root) = &self.project_root else {
+            return out;
+        };
+        let Ok(toml_text) = std::fs::read_to_string(root.join("Cargo.toml")) else {
+            return out;
+        };
+        let mut in_deps = false;
+        for line in toml_text.lines() {
+            let t = line.trim();
+            if t.starts_with('[') {
+                in_deps = t == "[dependencies]"
+                    || t.starts_with("[dependencies.")
+                    || t.ends_with(".dependencies]");
+                if let Some(sub) = t
+                    .strip_prefix("[dependencies.")
+                    .and_then(|s| s.strip_suffix(']'))
+                {
+                    out.push(sub.trim().to_string());
+                }
+                continue;
+            }
+            if in_deps && !t.is_empty() && !t.starts_with('#') {
+                if let Some((k, _)) = t.split_once('=') {
+                    let name = k.trim();
+                    if !name.is_empty() && !out.iter().any(|x| x == name) {
+                        out.push(name.to_string());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn refresh_intellisense(&mut self, manual: bool, query_lsp: bool) {
+        let Some(active) = self.tabs.get(self.active_tab) else {
+            self.intellisense.close();
             return;
         };
-        let Some(path) = tab.path.clone() else {
+        let active_text = active.content.clone();
+        let lang = active.language;
+        let tab_path = active.path.clone();
+        let cursor = self.editor_cursor_char.min(active_text.chars().count());
+
+        let other_texts: Vec<String> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != self.active_tab)
+            .map(|(_, t)| t.content.clone())
+            .collect();
+        let other_refs: Vec<&str> = other_texts.iter().map(String::as_str).collect();
+
+        let headers: Vec<String> = self
+            .installed_arduino_libs
+            .iter()
+            .flat_map(|lib| {
+                let mut h = Vec::new();
+                if let Some(dir) = &lib.install_dir {
+                    for sub in [dir.clone(), dir.join("src")] {
+                        if let Ok(entries) = std::fs::read_dir(sub) {
+                            for e in entries.flatten() {
+                                let p = e.path();
+                                if p.extension()
+                                    .and_then(|x| x.to_str())
+                                    .is_some_and(|x| x.eq_ignore_ascii_case("h") || x.eq_ignore_ascii_case("hpp"))
+                                {
+                                    if let Some(n) = p.file_name().and_then(|x| x.to_str()) {
+                                        h.push(n.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                h
+            })
+            .collect();
+
+        let crates = if lang == ProjectLanguage::Rust {
+            self.collect_project_crate_names()
+        } else {
+            Vec::new()
+        };
+
+        let (ctx, suggestions) = collect_completions(
+            &active_text,
+            &other_refs,
+            cursor,
+            lang,
+            &self.intellisense.lsp_items,
+            &headers,
+            &crates,
+            manual,
+        );
+
+        self.intellisense.signature_hint = extract_signature_hint(&active_text, cursor, lang);
+
+        let lsp_line = ctx.line;
+        let lsp_col = ctx.col_utf16;
+
+        self.intellisense.open = !suggestions.is_empty();
+        self.intellisense.suggestions = suggestions;
+        if self.intellisense.selected >= self.intellisense.suggestions.len() {
+            self.intellisense.selected = 0;
+        }
+        self.intellisense.context = Some(ctx);
+        self.intellisense.last_trigger_char = if self.intellisense.open || manual {
+            Some(cursor)
+        } else {
+            None
+        };
+
+        // Also query live clangd / rust-analyzer asynchronously with the EXACT cursor (line, col)!
+        if query_lsp && self.settings.lsp_enabled {
+            self.ensure_lsp_for_active_tab();
+            if let (Some(client), Some(path)) = (&mut self.lsp_client, tab_path) {
+                let _ = client.did_change(&path, &active_text);
+                let _ = client.request_completion(&path, lsp_line, lsp_col);
+            }
+        }
+    }
+
+    fn accept_intellisense(&mut self, idx: usize) {
+        let Some(item) = self.intellisense.suggestions.get(idx).cloned() else {
+            self.intellisense.close();
             return;
         };
-        let line = tab.content.lines().count().saturating_sub(1) as u32;
-        let col = tab.content.lines().last().map(|l| l.len() as u32).unwrap_or(0);
-        if let Some(client) = &mut self.lsp_client {
-            let _ = client.did_change(&path, &tab.content);
-            let _ = client.request_completion(&path, line, col);
+        let Some(ctx) = self.intellisense.context.clone() else {
+            self.intellisense.close();
+            return;
+        };
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            let (updated, new_cursor) = apply_completion(&tab.content, &ctx, &item);
+            tab.content = updated;
+            tab.dirty = true;
+            self.pending_cursor_char = Some(new_cursor);
+            self.editor_cursor_char = new_cursor;
+            self.intellisense.lsp_dirty = true;
+        }
+        self.intellisense.close();
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            self.intellisense.signature_hint =
+                extract_signature_hint(&tab.content, self.editor_cursor_char, tab.language);
         }
     }
 
@@ -3760,33 +3901,96 @@ impl FerroApp {
                 }
             }
 
-            // LSP completions bar
-            if self.show_completions && !self.lsp_completions.is_empty() {
-                let mut picked: Option<String> = None;
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("LSP:").strong().color(palette.accent));
-                    for item in self.lsp_completions.iter().take(12) {
-                        if ui.small_button(&item.label).clicked() {
-                            picked = Some(item.insert_text.clone());
-                        }
-                    }
-                    if icon_button_sized(ui, Icon::Close, 20.0, &palette, false, true, None, "Close")
-                        .clicked()
+            // Signature Hint bar (when cursor is inside a function call like digitalWrite(...))
+            if let Some(hint) = &self.intellisense.signature_hint {
+                egui::Frame::NONE
+                    .fill(palette.bg_card)
+                    .stroke(Stroke::new(1.0_f32, palette.border))
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(egui::Margin::symmetric(10, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("ƒ")
+                                    .strong()
+                                    .color(palette.accent),
+                            );
+                            ui.label(
+                                RichText::new(hint.signature)
+                                    .font(FontId::monospace(12.0))
+                                    .color(palette.text_primary),
+                            );
+                        });
+                    });
+                ui.add_space(3.0);
+            }
+
+            // Intercept keyboard navigation for the open IntelliSense popup BEFORE TextEdit sees it
+            let mut accept_completion_idx: Option<usize> = None;
+            if self.intellisense.open && !self.intellisense.suggestions.is_empty() {
+                let nav = ui.ctx().input_mut(|i| {
+                    if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                        Some(1i8)
+                    } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                        Some(-1i8)
+                    } else if i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
+                        || i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
                     {
-                        self.show_completions = false;
+                        Some(2i8)
+                    } else if i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+                        Some(3i8)
+                    } else {
+                        None
                     }
                 });
-                if let Some(ins) = picked {
-                    if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                        tab.content.push_str(&ins);
-                        tab.dirty = true;
-                    }
-                    self.show_completions = false;
+                match nav {
+                    Some(1) => self.intellisense.move_selection(1),
+                    Some(-1) => self.intellisense.move_selection(-1),
+                    Some(2) => accept_completion_idx = Some(self.intellisense.selected),
+                    Some(3) => self.intellisense.close(),
+                    _ => {}
                 }
-                ui.separator();
+            }
+            if let Some(idx) = accept_completion_idx {
+                self.accept_intellisense(idx);
+            }
+
+            // Debounced live LSP document sync (300ms after typing) for continuous diagnostics
+            let now = ui.ctx().input(|i| i.time);
+            if self.intellisense.lsp_dirty && now - self.intellisense.last_change_time > 0.30 {
+                self.intellisense.lsp_dirty = false;
+                if self.settings.lsp_enabled {
+                    self.ensure_lsp_for_active_tab();
+                    if let (Some(client), Some(tab)) =
+                        (&mut self.lsp_client, self.tabs.get(self.active_tab))
+                    {
+                        if let Some(p) = &tab.path {
+                            let _ = client.did_change(p, &tab.content);
+                        }
+                    }
+                }
             }
 
             let font_size = self.settings.editor_font_size;
+            let active_tab_path = self
+                .tabs
+                .get(self.active_tab)
+                .and_then(|t| t.path.clone());
+            let diag_lines: std::collections::HashSet<usize> = self
+                .diagnostics
+                .iter()
+                .filter(|d| {
+                    active_tab_path.as_ref().is_some_and(|p| {
+                        let p_str = p.display().to_string();
+                        d.file.eq_ignore_ascii_case(&p_str)
+                            || p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| d.file.ends_with(n))
+                    })
+                })
+                .map(|d| d.line)
+                .collect();
+
             let Some(tab) = self.tabs.get_mut(self.active_tab) else {
                 return;
             };
@@ -3797,7 +4001,9 @@ impl FerroApp {
             let line_count = tab.content.lines().count().max(1);
             let mut gutter = String::with_capacity(line_count * 6);
             for n in 1..=line_count {
-                if hl_line == Some(n) {
+                if diag_lines.contains(&n) {
+                    gutter.push_str(&format!("!{:>3}\n", n));
+                } else if hl_line == Some(n) {
                     gutter.push_str(&format!(">{:>3}\n", n));
                 } else {
                     gutter.push_str(&format!("{:>4}\n", n));
@@ -3814,6 +4020,10 @@ impl FerroApp {
                 .max(1.0) as usize;
             let editor_id = egui::Id::new(("ferro_code_edit", self.active_tab));
             let pending_cursor = self.pending_cursor_char.take();
+
+            let mut text_changed = false;
+            let mut cursor_moved = false;
+            let mut editor_lost_focus = false;
 
             ScrollArea::both()
                 .id_salt("code_editor_scroll")
@@ -3854,15 +4064,71 @@ impl FerroApp {
                             output.response.request_focus();
                             self.editor_cursor_char = target_char;
                         } else if let Some(range) = output.cursor_range {
-                            self.editor_cursor_char = range.primary.ccursor.index;
+                            let idx = range.primary.ccursor.index;
+                            if idx != self.editor_cursor_char {
+                                cursor_moved = true;
+                            }
+                            self.editor_cursor_char = idx;
+                            // Track exact pixel position right below the live cursor for IntelliSense popup
+                            let caret = output.galley.pos_from_cursor(&range.primary);
+                            self.intellisense.anchor_pos = Some(
+                                output.galley_pos + Vec2::new(caret.min.x, caret.max.y),
+                            );
                         }
 
                         if output.response.changed() {
                             tab.dirty = true;
                             tab.highlighted_line = None;
+                            text_changed = true;
+                        }
+                        if output.response.lost_focus() {
+                            editor_lost_focus = true;
                         }
                     });
                 });
+
+            if text_changed {
+                self.intellisense.lsp_items.clear();
+                self.intellisense.lsp_dirty = true;
+                self.intellisense.last_change_time = now;
+                self.refresh_intellisense(false, true);
+            } else if cursor_moved {
+                if let Some(tab) = self.tabs.get(self.active_tab) {
+                    self.intellisense.signature_hint =
+                        extract_signature_hint(&tab.content, self.editor_cursor_char, tab.language);
+                }
+                if self.intellisense.open
+                    && self
+                        .intellisense
+                        .last_trigger_char
+                        .is_some_and(|prev| prev != self.editor_cursor_char)
+                {
+                    self.intellisense.close();
+                }
+            }
+
+            // Render floating VS Code-style IntelliSense popup anchored at the live cursor
+            if self.intellisense.open && !self.intellisense.suggestions.is_empty() {
+                let anchor = self
+                    .intellisense
+                    .anchor_pos
+                    .unwrap_or_else(|| ui.min_rect().left_top() + Vec2::new(90.0, 60.0));
+                if let Some(clicked_idx) = show_completion_popup(
+                    ui.ctx(),
+                    anchor,
+                    &palette,
+                    &self.intellisense.suggestions,
+                    self.intellisense.selected,
+                ) {
+                    self.accept_intellisense(clicked_idx);
+                } else if editor_lost_focus {
+                    // Close popup if user clicked away somewhere else (not on a popup item)
+                    let pointer_clicked = ui.ctx().input(|i| i.pointer.any_click());
+                    if pointer_clicked {
+                        self.intellisense.close();
+                    }
+                }
+            }
         });
     }
 
@@ -4000,7 +4266,7 @@ impl FerroApp {
         let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         if esc {
             self.show_command_palette = false;
-            self.show_completions = false;
+            self.intellisense.close();
             self.show_find_bar = false;
             self.show_project_search = false;
             self.settings_dialog.open = false;

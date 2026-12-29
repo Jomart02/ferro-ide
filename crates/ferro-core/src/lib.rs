@@ -29,7 +29,10 @@ pub use extensions::{
 pub use ffi_bridge::{bridge_cpp_dir_to_rust, bridge_cpp_zip_to_rust, BridgeReport};
 pub use i18n::{detect_system_language, LanguagePreference, UiLanguage};
 pub use keybindings::{ActionId, KeyChord, KeybindingsConfig};
-pub use lsp::{LspClient, LspCompletionItem, LspEvent};
+pub use lsp::{
+    discover_arduino_include_dirs, ensure_arduino_clangd_config, CompletionKind, LspClient,
+    LspCompletionItem, LspEvent,
+};
 pub use mcp::{
     generate_mcp_client_config, handle_mcp_rpc, run_stdio_mcp_server, IdeCommand, IdeLiveState,
     McpBridgeServer, OpenTabSummary, SerialSnapshotLine, DEFAULT_MCP_PORT,

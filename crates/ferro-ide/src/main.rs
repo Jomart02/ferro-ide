@@ -5,6 +5,7 @@ mod app_icon;
 mod editor_ops;
 mod highlight;
 mod icons;
+mod intellisense;
 mod pinout_ui;
 mod plotter_ui;
 mod settings_ui;

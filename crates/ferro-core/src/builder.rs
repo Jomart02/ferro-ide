@@ -420,6 +420,17 @@ pub fn run_command_streaming(
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
+    // Automatically add bundled Arduino avr-gcc to PATH so Rust avr-hal projects link cleanly
+    if let Some(avr_bin) = discover_avr_gcc_bin() {
+        let cur_path = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths: Vec<PathBuf> = std::env::split_paths(&cur_path).collect();
+        if !paths.iter().any(|p| p == &avr_bin) {
+            paths.insert(0, avr_bin);
+            if let Ok(joined) = std::env::join_paths(paths) {
+                cmd.env("PATH", joined);
+            }
+        }
+    }
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -465,4 +476,30 @@ pub fn run_command_streaming(
     let _ = h_err.join();
 
     matches!(status, Ok(st) if st.success())
+}
+
+fn discover_avr_gcc_bin() -> Option<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        roots.push(PathBuf::from(local).join("Arduino15"));
+    }
+    if let Some(home) = dirs::home_dir() {
+        roots.push(home.join(".arduino15"));
+    }
+    for root in roots {
+        let tools = root
+            .join("packages")
+            .join("arduino")
+            .join("tools")
+            .join("avr-gcc");
+        if let Ok(entries) = std::fs::read_dir(&tools) {
+            for e in entries.flatten() {
+                let bin = e.path().join("bin");
+                if bin.is_dir() {
+                    return Some(bin);
+                }
+            }
+        }
+    }
+    None
 }

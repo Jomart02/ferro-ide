@@ -6,11 +6,58 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionKind {
+    Function,
+    Method,
+    Variable,
+    Constant,
+    Struct,
+    Keyword,
+    Macro,
+    Header,
+    Module,
+    Snippet,
+}
+
+impl CompletionKind {
+    pub fn from_lsp_kind(kind: u64) -> Self {
+        match kind {
+            2 => Self::Method,
+            3 | 4 => Self::Function,
+            5 | 6 => Self::Variable,
+            7 | 8 | 13 | 22 => Self::Struct,
+            9 => Self::Module,
+            14 => Self::Keyword,
+            15 => Self::Snippet,
+            17 | 19 => Self::Header,
+            21 => Self::Constant,
+            _ => Self::Function,
+        }
+    }
+
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::Function => "fn",
+            Self::Method => "mt",
+            Self::Variable => "var",
+            Self::Constant => "con",
+            Self::Struct => "typ",
+            Self::Keyword => "kw",
+            Self::Macro => "mac",
+            Self::Header => "inc",
+            Self::Module => "mod",
+            Self::Snippet => "snp",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LspCompletionItem {
     pub label: String,
     pub detail: Option<String>,
     pub insert_text: String,
+    pub kind: CompletionKind,
 }
 
 #[derive(Debug, Clone)]
@@ -40,7 +87,16 @@ impl LspClient {
         executable: &Path,
         root_dir: &Path,
     ) -> Result<Self, String> {
+        // For C++ / Arduino projects, automatically generate a lightweight `.clangd`
+        // config with Arduino core + libraries include paths so clangd understands Arduino.h & .ino!
+        if server_name == "clangd" {
+            ensure_arduino_clangd_config(root_dir);
+        }
+
         let mut cmd = Command::new(executable);
+        if server_name == "clangd" {
+            cmd.args(["--background-index", "--header-insertion=never"]);
+        }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -94,7 +150,10 @@ impl LspClient {
                 "capabilities": {
                     "textDocument": {
                         "completion": {
-                            "completionItem": { "snippetSupport": false }
+                            "completionItem": {
+                                "snippetSupport": false,
+                                "documentationFormat": ["plaintext"]
+                            }
                         },
                         "publishDiagnostics": {}
                     }
@@ -120,11 +179,12 @@ impl LspClient {
 
     pub fn did_open(&mut self, path: &Path, language_id: &str, text: &str) -> Result<(), String> {
         self.doc_version += 1;
+        let uri_path = self.effective_uri_path(path);
         self.send_notification(
             "textDocument/didOpen",
             json!({
                 "textDocument": {
-                    "uri": path_to_file_uri(path),
+                    "uri": path_to_file_uri(&uri_path),
                     "languageId": language_id,
                     "version": self.doc_version,
                     "text": text
@@ -135,11 +195,12 @@ impl LspClient {
 
     pub fn did_change(&mut self, path: &Path, text: &str) -> Result<(), String> {
         self.doc_version += 1;
+        let uri_path = self.effective_uri_path(path);
         self.send_notification(
             "textDocument/didChange",
             json!({
                 "textDocument": {
-                    "uri": path_to_file_uri(path),
+                    "uri": path_to_file_uri(&uri_path),
                     "version": self.doc_version
                 },
                 "contentChanges": [{ "text": text }]
@@ -153,13 +214,30 @@ impl LspClient {
         line: u32,
         character: u32,
     ) -> Result<(), String> {
+        let uri_path = self.effective_uri_path(path);
         self.send_request(
             "textDocument/completion",
             json!({
-                "textDocument": { "uri": path_to_file_uri(path) },
+                "textDocument": { "uri": path_to_file_uri(&uri_path) },
                 "position": { "line": line, "character": character }
             }),
         )
+    }
+
+    /// Maps `.ino` sketches to a virtual `.ino.cpp` URI when talking to `clangd`,
+    /// because clangd recognizes `.cpp` natively as C++ even without compile_commands.json.
+    fn effective_uri_path(&self, path: &Path) -> PathBuf {
+        if self.server_name == "clangd"
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("ino"))
+        {
+            let mut s = path.as_os_str().to_os_string();
+            s.push(".cpp");
+            return PathBuf::from(s);
+        }
+        path.to_path_buf()
     }
 
     fn send_request(&mut self, method: &str, params: Value) -> Result<(), String> {
@@ -198,6 +276,96 @@ impl Drop for LspClient {
     fn drop(&mut self) {
         let _ = self.send_notification("exit", json!({}));
         let _ = self.child.kill();
+    }
+}
+
+/// Discovers installed Arduino core & library include directories and writes a `.clangd`
+/// config file (only if one does not already exist) so `clangd` resolves `#include <Arduino.h>`
+/// and user libraries out of the box.
+pub fn ensure_arduino_clangd_config(project_dir: &Path) {
+    let clangd_file = project_dir.join(".clangd");
+    if clangd_file.exists() {
+        return;
+    }
+
+    let mut include_dirs = Vec::new();
+    for dir in discover_arduino_include_dirs() {
+        let cleaned = dir.display().to_string().replace('\\', "/");
+        if !include_dirs.contains(&cleaned) {
+            include_dirs.push(cleaned);
+        }
+    }
+    if include_dirs.is_empty() {
+        return;
+    }
+
+    let mut yaml = String::from("# Auto-generated by FerroIDE for Arduino C++ IntelliSense\nCompileFlags:\n  Add:\n    - \"-xc++\"\n    - \"-std=gnu++17\"\n    - \"-DARDUINO=10819\"\n    - \"-DF_CPU=16000000L\"\n");
+    for inc in include_dirs.iter().take(24) {
+        yaml.push_str(&format!("    - \"-I{}\"\n", inc));
+    }
+    let _ = std::fs::write(clangd_file, yaml);
+}
+
+/// Scans standard Arduino15 core & user library folders for C/C++ header directories.
+pub fn discover_arduino_include_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+
+    let mut arduino15_roots = Vec::new();
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        arduino15_roots.push(PathBuf::from(local).join("Arduino15"));
+    }
+    if let Some(home) = dirs::home_dir() {
+        arduino15_roots.push(home.join(".arduino15"));
+        arduino15_roots.push(home.join("Documents").join("Arduino"));
+        arduino15_roots.push(home.join("Arduino"));
+    }
+
+    // 1. Arduino AVR / SAMD / RP2040 cores & standard variants
+    for root in &arduino15_roots {
+        let avr_hw = root.join("packages").join("arduino").join("hardware").join("avr");
+        if let Ok(entries) = std::fs::read_dir(&avr_hw) {
+            if let Some(ver_dir) = entries.flatten().map(|e| e.path()).find(|p| p.is_dir()) {
+                let core = ver_dir.join("cores").join("arduino");
+                let variant = ver_dir.join("variants").join("standard");
+                if core.is_dir() {
+                    dirs.push(core);
+                }
+                if variant.is_dir() {
+                    dirs.push(variant);
+                }
+                let bundled_libs = ver_dir.join("libraries");
+                collect_library_src_dirs(&bundled_libs, &mut dirs, 8);
+            }
+        }
+        // User libraries directory
+        let user_libs = root.join("libraries");
+        collect_library_src_dirs(&user_libs, &mut dirs, 16);
+    }
+
+    dirs
+}
+
+fn collect_library_src_dirs(libs_root: &Path, out: &mut Vec<PathBuf>, max_count: usize) {
+    let Ok(entries) = std::fs::read_dir(libs_root) else {
+        return;
+    };
+    let mut added = 0usize;
+    for entry in entries.flatten() {
+        if added >= max_count {
+            break;
+        }
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let src = path.join("src");
+        if src.is_dir() {
+            out.push(src);
+            added += 1;
+        } else {
+            out.push(path);
+            added += 1;
+        }
     }
 }
 
@@ -243,7 +411,12 @@ fn handle_server_message(msg: &Value, server_name: &str, tx: &mpsc::Sender<LspEv
                 .get("uri")
                 .and_then(|v| v.as_str())
                 .unwrap_or_default();
-            let file = file_uri_to_path_string(uri);
+            let raw_file = file_uri_to_path_string(uri);
+            // Map virtual `.ino.cpp` back to `.ino`
+            let file = raw_file
+                .strip_suffix(".ino.cpp")
+                .map(|stem| format!("{}.ino", stem))
+                .unwrap_or(raw_file);
             let mut items = Vec::new();
             if let Some(diags) = params.get("diagnostics").and_then(|v| v.as_array()) {
                 for d in diags {
@@ -289,7 +462,7 @@ fn handle_server_message(msg: &Value, server_name: &str, tx: &mpsc::Sender<LspEv
             .or_else(|| result.get("items").and_then(|v| v.as_array()));
         if let Some(arr) = list {
             let mut comps = Vec::new();
-            for item in arr.iter().take(25) {
+            for item in arr.iter().take(40) {
                 if let Some(label) = item.get("label").and_then(|v| v.as_str()) {
                     let detail = item
                         .get("detail")
@@ -298,12 +471,24 @@ fn handle_server_message(msg: &Value, server_name: &str, tx: &mpsc::Sender<LspEv
                     let insert_text = item
                         .get("insertText")
                         .and_then(|v| v.as_str())
+                        .or_else(|| {
+                            item.get("textEdit")
+                                .and_then(|te| te.get("newText"))
+                                .and_then(|v| v.as_str())
+                        })
                         .unwrap_or(label)
+                        .trim_start()
                         .to_string();
+                    let kind = item
+                        .get("kind")
+                        .and_then(|v| v.as_u64())
+                        .map(CompletionKind::from_lsp_kind)
+                        .unwrap_or(CompletionKind::Function);
                     comps.push(LspCompletionItem {
-                        label: label.to_string(),
+                        label: label.trim_start().to_string(),
                         detail,
                         insert_text,
+                        kind,
                     });
                 }
             }
@@ -326,6 +511,9 @@ pub fn path_to_file_uri(path: &Path) -> String {
 }
 
 fn file_uri_to_path_string(uri: &str) -> String {
-    let stripped = uri.strip_prefix("file:///").or_else(|| uri.strip_prefix("file://")).unwrap_or(uri);
+    let stripped = uri
+        .strip_prefix("file:///")
+        .or_else(|| uri.strip_prefix("file://"))
+        .unwrap_or(uri);
     PathBuf::from(stripped).display().to_string()
 }
