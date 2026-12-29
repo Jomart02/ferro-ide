@@ -1,0 +1,15 @@
+[package]
+name = "ferro-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ferro"
+path = "src/main.rs"
+
+[dependencies]
+ferro-core = { path = "../ferro-core" }
+clap.workspace = true
+serde_json.workspace = true

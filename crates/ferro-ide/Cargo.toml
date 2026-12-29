@@ -1,0 +1,13 @@
+[package]
+name = "ferro-ide"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+ferro-core = { path = "../ferro-core" }
+eframe.workspace = true
+egui.workspace = true
+rfd.workspace = true
+chrono.workspace = true
