@@ -27,7 +27,47 @@ impl Default for SshProfile {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct UiPanelsConfig {
+    // Left Activity Rail items
+    pub rail_devices: bool,
+    pub rail_files: bool,
+    pub rail_libraries: bool,
+    pub rail_toolchains: bool,
+    pub rail_extensions: bool,
+    pub rail_remote_debug: bool,
+    // Bottom Dock tabs
+    pub dock_serial: bool,
+    pub dock_terminal: bool,
+    pub dock_plotter: bool,
+    pub dock_problems: bool,
+    pub dock_build_log: bool,
+    pub dock_pinout: bool,
+    pub dock_boards: bool,
+}
+
+impl Default for UiPanelsConfig {
+    fn default() -> Self {
+        Self {
+            rail_devices: true,
+            rail_files: true,
+            rail_libraries: true,
+            rail_toolchains: true,
+            rail_extensions: true,
+            rail_remote_debug: true,
+            dock_serial: true,
+            dock_terminal: true,
+            dock_plotter: true,
+            dock_problems: true,
+            dock_build_log: true,
+            dock_pinout: true,
+            dock_boards: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppSettings {
     pub language_pref: LanguagePreference,
@@ -39,6 +79,7 @@ pub struct AppSettings {
     pub mcp_enabled: bool,
     pub mcp_port: u16,
     pub settings_expanded: bool,
+    pub panels: UiPanelsConfig,
     pub last_project_dir: Option<PathBuf>,
     pub disabled_plugins: Vec<String>,
     pub ssh_profiles: Vec<SshProfile>,
@@ -57,6 +98,7 @@ impl Default for AppSettings {
             mcp_enabled: true,
             mcp_port: 43117,
             settings_expanded: false,
+            panels: UiPanelsConfig::default(),
             last_project_dir: None,
             disabled_plugins: Vec::new(),
             ssh_profiles: vec![SshProfile::default()],

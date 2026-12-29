@@ -39,7 +39,7 @@ pub use plotter::{parse_plotter_line, PlotterBuffer};
 pub use project::{ProjectLanguage, ProjectTemplate, RunnerEvent, TaskRunner};
 pub use remote::{spawn_probe_rs_rtt, spawn_rpi_ssh_deploy};
 pub use serial::{LineEnding, SerialDirection, SerialEntry, SerialMonitor};
-pub use settings::{AppSettings, SshProfile};
+pub use settings::{AppSettings, SshProfile, UiPanelsConfig};
 pub use terminal::EmbeddedTerminal;
 pub use theme::{parse_hex_rgb, ThemeColors, ThemeDefinition};
 pub use toolchain::{ToolInfo, ToolKind, ToolchainReport, ToolchainScanner};

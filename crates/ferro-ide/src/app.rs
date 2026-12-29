@@ -153,8 +153,10 @@ pub struct FerroApp {
     palette_query: String,
     sidebar_open: bool,
     sidebar_tab: SidebarTab,
+    temp_sidebar_tab: Option<SidebarTab>,
     bottom_open: bool,
     bottom_tab: BottomTab,
+    temp_bottom_tab: Option<BottomTab>,
     board_filter: String,
     status_message: String,
 }
@@ -219,7 +221,7 @@ impl FerroApp {
         let mut terminal = EmbeddedTerminal::new();
         let _ = terminal.start(settings.last_project_dir.as_deref(), settings.mcp_port);
 
-        let settings_dialog = SettingsDialogState::new(settings.mcp_port);
+        let settings_dialog = SettingsDialogState::new(&settings);
         let default_baud = settings.default_baud;
 
         let status_message = lang
@@ -278,8 +280,10 @@ impl FerroApp {
             palette_query: String::new(),
             sidebar_open: true,
             sidebar_tab: SidebarTab::Devices,
+            temp_sidebar_tab: None,
             bottom_open: true,
             bottom_tab: BottomTab::SerialMonitor,
+            temp_bottom_tab: None,
             board_filter: String::new(),
             status_message,
         };
@@ -511,6 +515,121 @@ impl FerroApp {
             ExtensionRegistry::load(&self.settings, self.project_root.as_deref());
         let tid = self.settings.active_theme_id.clone();
         self.apply_theme(ctx, &tid);
+    }
+
+    fn is_sidebar_pinned(&self, tab: SidebarTab) -> bool {
+        let p = &self.settings.panels;
+        match tab {
+            SidebarTab::Devices => p.rail_devices,
+            SidebarTab::Files => p.rail_files,
+            SidebarTab::Libraries => p.rail_libraries,
+            SidebarTab::Toolchains => p.rail_toolchains,
+            SidebarTab::Extensions => p.rail_extensions,
+            SidebarTab::RemoteDebug => p.rail_remote_debug,
+        }
+    }
+
+    fn is_bottom_pinned(&self, tab: BottomTab) -> bool {
+        let p = &self.settings.panels;
+        match tab {
+            BottomTab::SerialMonitor => p.dock_serial,
+            BottomTab::Terminal => p.dock_terminal,
+            BottomTab::SerialPlotter => p.dock_plotter,
+            BottomTab::Problems => p.dock_problems,
+            BottomTab::BuildLog => p.dock_build_log,
+            BottomTab::Pinout => p.dock_pinout,
+            BottomTab::BoardsCatalog => p.dock_boards,
+        }
+    }
+
+    fn activate_sidebar_tab(&mut self, tab: SidebarTab) {
+        self.sidebar_tab = tab;
+        self.sidebar_open = true;
+        if self.is_sidebar_pinned(tab) {
+            self.temp_sidebar_tab = None;
+        } else {
+            self.temp_sidebar_tab = Some(tab);
+        }
+    }
+
+    fn activate_bottom_tab(&mut self, tab: BottomTab) {
+        self.bottom_tab = tab;
+        self.bottom_open = true;
+        if self.is_bottom_pinned(tab) {
+            self.temp_bottom_tab = None;
+        } else {
+            self.temp_bottom_tab = Some(tab);
+        }
+    }
+
+    fn commit_settings_draft(&mut self, ctx: &egui::Context, new_settings: AppSettings) {
+        let old = self.settings.clone();
+        self.settings = new_settings;
+
+        if self.settings.language_pref != old.language_pref {
+            self.lang = self.settings.language_pref.resolve();
+        }
+        if self.settings.disabled_plugins != old.disabled_plugins {
+            self.extensions =
+                ExtensionRegistry::load(&self.settings, self.project_root.as_deref());
+        }
+        if self.settings.active_theme_id != old.active_theme_id
+            || self.settings.disabled_plugins != old.disabled_plugins
+        {
+            let tid = self.settings.active_theme_id.clone();
+            self.apply_theme(ctx, &tid);
+        }
+        if self.settings.default_baud != old.default_baud {
+            self.serial_baud = self.settings.default_baud;
+        }
+        if !self.settings.lsp_enabled {
+            self.lsp_client = None;
+            self.lsp_status = "LSP: off".into();
+        }
+        if self.settings.mcp_enabled != old.mcp_enabled
+            || self.settings.mcp_port != old.mcp_port
+        {
+            self.restart_mcp_bridge();
+        }
+
+        // If the currently visible sidebar/bottom tab was disabled in Settings, switch cleanly
+        if !self.is_sidebar_pinned(self.sidebar_tab) && self.temp_sidebar_tab != Some(self.sidebar_tab) {
+            let all = [
+                SidebarTab::Devices,
+                SidebarTab::Files,
+                SidebarTab::Libraries,
+                SidebarTab::Toolchains,
+                SidebarTab::Extensions,
+                SidebarTab::RemoteDebug,
+            ];
+            if let Some(first) = all.into_iter().find(|&t| self.is_sidebar_pinned(t)) {
+                self.sidebar_tab = first;
+            } else {
+                self.sidebar_open = false;
+            }
+        }
+        if !self.is_bottom_pinned(self.bottom_tab) && self.temp_bottom_tab != Some(self.bottom_tab) {
+            let all = [
+                BottomTab::SerialMonitor,
+                BottomTab::Terminal,
+                BottomTab::SerialPlotter,
+                BottomTab::Problems,
+                BottomTab::BuildLog,
+                BottomTab::Pinout,
+                BottomTab::BoardsCatalog,
+            ];
+            if let Some(first) = all.into_iter().find(|&t| self.is_bottom_pinned(t)) {
+                self.bottom_tab = first;
+            } else {
+                self.bottom_open = false;
+            }
+        }
+
+        let _ = self.settings.save();
+        self.status_message = self
+            .lang
+            .tr("Настройки применены и сохранены.", "Settings applied and saved.")
+            .to_string();
     }
 
     fn current_devices(&self) -> Vec<DetectedDevice> {
@@ -1299,7 +1418,7 @@ impl FerroApp {
                         )
                         .clicked()
                         {
-                            self.settings_dialog.open = !self.settings_dialog.open;
+                            self.settings_dialog.toggle_with(&self.settings);
                         }
 
                         // Live MCP Bridge icon button
@@ -1330,8 +1449,8 @@ impl FerroApp {
                         )
                         .clicked()
                         {
-                            self.settings_dialog.page = SettingsPage::McpAi;
-                            self.settings_dialog.open = true;
+                            self.settings_dialog
+                                .open_with(&self.settings, Some(SettingsPage::McpAi));
                         }
 
                         if icon_button_sized(
@@ -1476,13 +1595,16 @@ impl FerroApp {
                     ];
 
                     for (tab, icon, badge, tip) in items {
+                        if !self.is_sidebar_pinned(tab) && self.temp_sidebar_tab != Some(tab) {
+                            continue;
+                        }
                         let is_active = self.sidebar_open && self.sidebar_tab == tab;
                         if rail_button(ui, icon, is_active, badge, &palette, tip).clicked() {
                             if is_active {
                                 self.sidebar_open = false;
+                                self.temp_sidebar_tab = None;
                             } else {
-                                self.sidebar_tab = tab;
-                                self.sidebar_open = true;
+                                self.activate_sidebar_tab(tab);
                             }
                         }
                         ui.add_space(4.0);
@@ -1500,7 +1622,7 @@ impl FerroApp {
                         )
                         .clicked()
                         {
-                            self.settings_dialog.open = !self.settings_dialog.open;
+                            self.settings_dialog.toggle_with(&self.settings);
                         }
                         ui.add_space(4.0);
                         if rail_button(
@@ -1515,9 +1637,9 @@ impl FerroApp {
                         {
                             if self.bottom_open && self.bottom_tab == BottomTab::Terminal {
                                 self.bottom_open = false;
+                                self.temp_bottom_tab = None;
                             } else {
-                                self.bottom_open = true;
-                                self.bottom_tab = BottomTab::Terminal;
+                                self.activate_bottom_tab(BottomTab::Terminal);
                             }
                         }
                     });
@@ -1568,6 +1690,7 @@ impl FerroApp {
                         .clicked()
                         {
                             self.sidebar_open = false;
+                            self.temp_sidebar_tab = None;
                         }
                     });
                 });
@@ -2027,8 +2150,8 @@ impl FerroApp {
             )
             .clicked()
             {
-                self.settings_dialog.page = SettingsPage::Plugins;
-                self.settings_dialog.open = true;
+                self.settings_dialog
+                    .open_with(&self.settings, Some(SettingsPage::Plugins));
             }
             if icon_button_sized(
                 ui,
@@ -2096,8 +2219,8 @@ impl FerroApp {
                 )
                 .clicked()
                 {
-                    self.settings_dialog.page = SettingsPage::RemoteSsh;
-                    self.settings_dialog.open = true;
+                    self.settings_dialog
+                        .open_with(&self.settings, Some(SettingsPage::RemoteSsh));
                 }
                 if icon_button_sized(
                     ui,
@@ -2189,14 +2312,14 @@ impl FerroApp {
         let lang = self.lang;
         let palette = self.palette;
 
-        let max_dock_h = (ctx.screen_rect().height() * 0.65).clamp(240.0, 560.0);
+        let max_dock_h = (ctx.screen_rect().height() * 0.72).clamp(260.0, 680.0);
         egui::TopBottomPanel::bottom("bottom_dock")
             .resizable(true)
-            .default_height(235.0)
-            .min_height(130.0)
+            .default_height(240.0)
+            .min_height(140.0)
             .max_height(max_dock_h)
             .show(ctx, |ui| {
-                // Icon-only bottom tab bar
+                // Icon-only bottom tab bar (respects Settings visibility + temporary search reveal!)
                 ui.horizontal(|ui| {
                     let tabs: [(BottomTab, Icon, &str); 7] = [
                         (BottomTab::SerialMonitor, Icon::Console, "Serial Monitor"),
@@ -2229,6 +2352,9 @@ impl FerroApp {
                     ];
 
                     for (tab, icon, tip) in tabs {
+                        if !self.is_bottom_pinned(tab) && self.temp_bottom_tab != Some(tab) {
+                            continue;
+                        }
                         let active = self.bottom_tab == tab;
                         let tint = if tab == BottomTab::SerialMonitor && self.serial.is_connected()
                         {
@@ -2241,7 +2367,7 @@ impl FerroApp {
                         if icon_button_sized(ui, icon, 28.0, &palette, active, true, tint, tip)
                             .clicked()
                         {
-                            self.bottom_tab = tab;
+                            self.activate_bottom_tab(tab);
                         }
                     }
 
@@ -2271,6 +2397,7 @@ impl FerroApp {
                         .clicked()
                         {
                             self.bottom_open = false;
+                            self.temp_bottom_tab = None;
                         }
                     });
                 });
@@ -2362,33 +2489,44 @@ impl FerroApp {
         });
 
         ui.add_space(4.0);
-        let log_h = (ui.available_height() - 34.0).max(50.0);
+        let log_h = (ui.available_height() - 40.0).max(52.0);
         let lines = self.terminal.snapshot_lines();
 
-        ScrollArea::vertical()
-            .id_salt("term_scroll")
-            .max_height(log_h)
-            .stick_to_bottom(true)
+        egui::Frame::NONE
+            .fill(palette.bg_editor)
+            .stroke(Stroke::new(1.0_f32, palette.border))
+            .corner_radius(4.0)
+            .inner_margin(egui::Margin::symmetric(8, 5))
             .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                for line in &lines {
-                    let color = if line.starts_with("$ ") {
-                        palette.accent
-                    } else if line.starts_with("[err]") {
-                        Color32::from_rgb(245, 115, 110)
-                    } else if line.starts_with("[FerroIDE") {
-                        Color32::from_rgb(100, 215, 145)
-                    } else {
-                        palette.text_primary
-                    };
-                    ui.label(RichText::new(line).font(FontId::monospace(12.5)).color(color));
-                }
+                ScrollArea::vertical()
+                    .id_salt("term_scroll")
+                    .min_scrolled_height(log_h)
+                    .max_height(log_h)
+                    .auto_shrink([false, false])
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        for line in &lines {
+                            let color = if line.starts_with("$ ") {
+                                palette.accent
+                            } else if line.starts_with("[err]") {
+                                Color32::from_rgb(245, 115, 110)
+                            } else if line.starts_with("[FerroIDE") {
+                                Color32::from_rgb(100, 215, 145)
+                            } else {
+                                palette.text_primary
+                            };
+                            ui.label(RichText::new(line).font(FontId::monospace(12.5)).color(color));
+                        }
+                    });
             });
 
+        ui.add_space(4.0);
+        let input_w = (ui.available_width() - 44.0).max(120.0);
         ui.horizontal(|ui| {
             let resp = ui.add(
                 TextEdit::singleline(&mut self.terminal_input)
-                    .desired_width((ui.available_width() - 38.0).max(160.0))
+                    .desired_width(input_w)
                     .hint_text(lang.tr(
                         "Команда CLI (ferro scan, cargo check, claude, codex, gemini...)",
                         "Run any CLI (ferro scan, cargo check, claude, codex, gemini...)",
@@ -2520,35 +2658,56 @@ impl FerroApp {
         });
 
         ui.add_space(4.0);
-        let log_h = (ui.available_height() - 34.0).max(50.0);
+        let log_h = (ui.available_height() - 40.0).max(52.0);
         let entries = self.serial.snapshot_logs();
 
-        ScrollArea::vertical()
-            .id_salt("serial_log_scroll")
-            .max_height(log_h)
-            .stick_to_bottom(self.serial_autoscroll)
+        egui::Frame::NONE
+            .fill(palette.bg_editor)
+            .stroke(Stroke::new(1.0_f32, palette.border))
+            .corner_radius(4.0)
+            .inner_margin(egui::Margin::symmetric(8, 5))
             .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                for entry in &entries {
-                    let (prefix, color) = match entry.direction {
-                        SerialDirection::Rx => ("< ", palette.text_primary),
-                        SerialDirection::Tx => ("> ", Color32::from_rgb(115, 220, 145)),
-                        SerialDirection::System => ("* ", palette.text_muted),
-                        SerialDirection::Error => ("! ", Color32::from_rgb(245, 115, 115)),
-                    };
-                    let line = if self.serial_timestamps {
-                        format!("[{}] {}{}", entry.timestamp, prefix, entry.text)
-                    } else {
-                        format!("{}{}", prefix, entry.text)
-                    };
-                    ui.label(RichText::new(line).font(FontId::monospace(12.5)).color(color));
-                }
+                ScrollArea::vertical()
+                    .id_salt("serial_log_scroll")
+                    .min_scrolled_height(log_h)
+                    .max_height(log_h)
+                    .auto_shrink([false, false])
+                    .stick_to_bottom(self.serial_autoscroll)
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        if entries.is_empty() {
+                            ui.label(
+                                RichText::new(lang.tr(
+                                    "Нажмите ▶ для подключения к COM-порту...",
+                                    "Click ▶ to connect to COM port...",
+                                ))
+                                .small()
+                                .weak(),
+                            );
+                        }
+                        for entry in &entries {
+                            let (prefix, color) = match entry.direction {
+                                SerialDirection::Rx => ("< ", palette.text_primary),
+                                SerialDirection::Tx => ("> ", Color32::from_rgb(115, 220, 145)),
+                                SerialDirection::System => ("* ", palette.text_muted),
+                                SerialDirection::Error => ("! ", Color32::from_rgb(245, 115, 115)),
+                            };
+                            let line = if self.serial_timestamps {
+                                format!("[{}] {}{}", entry.timestamp, prefix, entry.text)
+                            } else {
+                                format!("{}{}", prefix, entry.text)
+                            };
+                            ui.label(RichText::new(line).font(FontId::monospace(12.5)).color(color));
+                        }
+                    });
             });
 
+        ui.add_space(4.0);
+        let serial_input_w = (ui.available_width() - 156.0).max(120.0);
         ui.horizontal(|ui| {
             let resp = ui.add(
                 TextEdit::singleline(&mut self.serial_input)
-                    .desired_width((ui.available_width() - 155.0).max(150.0))
+                    .desired_width(serial_input_w)
                     .hint_text(lang.tr("Отправить в Serial...", "Send to Serial...")),
             );
             let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -2573,7 +2732,9 @@ impl FerroApp {
             .clicked();
             if (clicked || enter) && !self.serial_input.is_empty() {
                 let msg = std::mem::take(&mut self.serial_input);
-                let _ = self.serial.send_text(&msg, self.serial_ending);
+                if let Err(e) = self.serial.send_text(&msg, self.serial_ending) {
+                    self.status_message = e.to_string();
+                }
                 resp.request_focus();
             }
         });
@@ -2581,31 +2742,49 @@ impl FerroApp {
 
     fn ui_problems_panel(&mut self, ui: &mut Ui) {
         let diags = self.diagnostics.clone();
-        if diags.is_empty() {
-            ui.label(
-                RichText::new(self.lang.tr("Ошибок нет.", "No problems detected.")).weak(),
-            );
-            return;
-        }
-        ScrollArea::vertical().show(ui, |ui| {
-            for diag in &diags {
-                let color = match diag.severity {
-                    DiagnosticSeverity::Error => Color32::from_rgb(245, 110, 110),
-                    DiagnosticSeverity::Warning => Color32::from_rgb(240, 195, 95),
-                    DiagnosticSeverity::Info => Color32::from_rgb(110, 185, 245),
-                };
-                if ui
-                    .selectable_label(
-                        false,
-                        RichText::new(format!("{}:{} — {}", diag.file, diag.line, diag.message))
-                            .color(color),
-                    )
-                    .clicked()
-                {
-                    self.jump_to_diagnostic(diag);
-                }
-            }
-        });
+        let h = (ui.available_height() - 6.0).max(60.0);
+        egui::Frame::NONE
+            .fill(self.palette.bg_editor)
+            .stroke(Stroke::new(1.0_f32, self.palette.border))
+            .corner_radius(4.0)
+            .inner_margin(egui::Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                ScrollArea::vertical()
+                    .id_salt("problems_scroll")
+                    .min_scrolled_height(h)
+                    .max_height(h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        if diags.is_empty() {
+                            ui.label(
+                                RichText::new(self.lang.tr("Ошибок нет.", "No problems detected."))
+                                    .weak(),
+                            );
+                            return;
+                        }
+                        for diag in &diags {
+                            let color = match diag.severity {
+                                DiagnosticSeverity::Error => Color32::from_rgb(245, 110, 110),
+                                DiagnosticSeverity::Warning => Color32::from_rgb(240, 195, 95),
+                                DiagnosticSeverity::Info => Color32::from_rgb(110, 185, 245),
+                            };
+                            if ui
+                                .selectable_label(
+                                    false,
+                                    RichText::new(format!(
+                                        "{}:{} — {}",
+                                        diag.file, diag.line, diag.message
+                                    ))
+                                    .color(color),
+                                )
+                                .clicked()
+                            {
+                                self.jump_to_diagnostic(diag);
+                            }
+                        }
+                    });
+            });
     }
 
     fn ui_build_log(&mut self, ui: &mut Ui) {
@@ -2623,25 +2802,37 @@ impl FerroApp {
         {
             self.build_logs.clear();
         }
-        ScrollArea::vertical()
-            .id_salt("build_log_scroll")
-            .stick_to_bottom(true)
+        ui.add_space(4.0);
+        let h = (ui.available_height() - 10.0).max(52.0);
+        egui::Frame::NONE
+            .fill(self.palette.bg_editor)
+            .stroke(Stroke::new(1.0_f32, self.palette.border))
+            .corner_radius(4.0)
+            .inner_margin(egui::Margin::symmetric(8, 5))
             .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                for line in &self.build_logs {
-                    let color = if line.is_error {
-                        Color32::from_rgb(245, 120, 115)
-                    } else if line.is_system {
-                        self.palette.accent
-                    } else {
-                        self.palette.text_primary
-                    };
-                    ui.label(
-                        RichText::new(format!("[{}] {}", line.timestamp, line.text))
-                            .font(FontId::monospace(12.5))
-                            .color(color),
-                    );
-                }
+                ScrollArea::vertical()
+                    .id_salt("build_log_scroll")
+                    .min_scrolled_height(h)
+                    .max_height(h)
+                    .auto_shrink([false, false])
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        for line in &self.build_logs {
+                            let color = if line.is_error {
+                                Color32::from_rgb(245, 120, 115)
+                            } else if line.is_system {
+                                self.palette.accent
+                            } else {
+                                self.palette.text_primary
+                            };
+                            ui.label(
+                                RichText::new(format!("[{}] {}", line.timestamp, line.text))
+                                    .font(FontId::monospace(12.5))
+                                    .color(color),
+                            );
+                        }
+                    });
             });
     }
 
@@ -2712,8 +2903,8 @@ impl FerroApp {
                             .on_hover_text(lang.tr("Настройки языка", "Language settings"))
                             .clicked()
                         {
-                            self.settings_dialog.page = SettingsPage::LanguageUi;
-                            self.settings_dialog.open = true;
+                            self.settings_dialog
+                                .open_with(&self.settings, Some(SettingsPage::LanguageUi));
                         }
                         ui.separator();
                         let mcp_txt = if let Some(b) = &self.mcp_bridge {
@@ -2732,8 +2923,8 @@ impl FerroApp {
                             )
                             .clicked()
                         {
-                            self.settings_dialog.page = SettingsPage::McpAi;
-                            self.settings_dialog.open = true;
+                            self.settings_dialog
+                                .open_with(&self.settings, Some(SettingsPage::McpAi));
                         }
                         ui.separator();
                         if ui
@@ -2975,32 +3166,85 @@ impl FerroApp {
         let mut run_cmd = None;
         let mut insert_snip = None;
         let mut act = None;
+        let mut open_sidebar_tab: Option<SidebarTab> = None;
+        let mut open_bottom_tab: Option<BottomTab> = None;
 
         egui::Window::new(lang.tr("Палитра команд", "Command Palette"))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_width(520.0)
+            .default_width(540.0)
             .anchor(egui::Align2::CENTER_TOP, [0.0, 56.0])
             .show(ctx, |ui| {
                 let resp = ui.add(
                     TextEdit::singleline(&mut self.palette_query)
                         .desired_width(f32::INFINITY)
-                        .hint_text(lang.tr("Поиск команд, тем, плагинов...", "Search commands, themes, plugins...")),
+                        .hint_text(lang.tr(
+                            "Поиск панелей (включая скрытые), команд, тем, плагинов...",
+                            "Search panels (including hidden), commands, themes, plugins...",
+                        )),
                 );
                 resp.request_focus();
                 ui.separator();
 
                 let q = self.palette_query.to_ascii_lowercase();
-                ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                let hidden_tag = lang.tr(" (скрыто — временно показать)", " (hidden — show temporarily)");
+
+                ScrollArea::vertical().max_height(350.0).show(ui, |ui| {
+                    // Left Sidebar Panels (always discoverable even when hidden in Settings!)
+                    let side_items: [(SidebarTab, &str); 6] = [
+                        (SidebarTab::Devices, lang.tr("Панель: Подключённые платы (COM / UF2)", "Panel: Connected Devices (COM / UF2)")),
+                        (SidebarTab::Files, lang.tr("Панель: Файлы проекта", "Panel: Project Explorer")),
+                        (SidebarTab::Libraries, lang.tr("Панель: Менеджер библиотек (C++ / Rust)", "Panel: Library Manager (C++ / Rust)")),
+                        (SidebarTab::Toolchains, lang.tr("Панель: Тулчейны и таргеты", "Panel: Toolchains & Targets")),
+                        (SidebarTab::Extensions, lang.tr("Панель: Плагины и сниппеты", "Panel: Plugins & Snippets")),
+                        (SidebarTab::RemoteDebug, lang.tr("Панель: Raspberry Pi SSH и Debug", "Panel: Raspberry Pi SSH & Debug")),
+                    ];
+                    for (tab, base_lbl) in side_items {
+                        let pinned = self.is_sidebar_pinned(tab);
+                        let lbl = if pinned {
+                            base_lbl.to_string()
+                        } else {
+                            format!("{}{}", base_lbl, hidden_tag)
+                        };
+                        if q.is_empty() || lbl.to_ascii_lowercase().contains(&q) {
+                            if ui.selectable_label(false, lbl).clicked() {
+                                open_sidebar_tab = Some(tab);
+                            }
+                        }
+                    }
+
+                    // Bottom Dock Tabs (always discoverable even when hidden in Settings!)
+                    let bottom_items: [(BottomTab, &str); 7] = [
+                        (BottomTab::SerialMonitor, lang.tr("Нижняя панель: Serial Monitor", "Dock: Serial Monitor")),
+                        (BottomTab::Terminal, lang.tr("Нижняя панель: Терминал / AI CLI", "Dock: Terminal / AI CLI")),
+                        (BottomTab::SerialPlotter, lang.tr("Нижняя панель: Serial Plotter", "Dock: Serial Plotter")),
+                        (BottomTab::Problems, lang.tr("Нижняя панель: Проблемы и ошибки", "Dock: Problems & Diagnostics")),
+                        (BottomTab::BuildLog, lang.tr("Нижняя панель: Вывод сборки", "Dock: Build & Flash Output")),
+                        (BottomTab::Pinout, lang.tr("Нижняя панель: Распиновка плат (Pinout)", "Dock: Pinout Viewer")),
+                        (BottomTab::BoardsCatalog, lang.tr("Нижняя панель: Каталог плат", "Dock: Boards Catalog")),
+                    ];
+                    for (tab, base_lbl) in bottom_items {
+                        let pinned = self.is_bottom_pinned(tab);
+                        let lbl = if pinned {
+                            base_lbl.to_string()
+                        } else {
+                            format!("{}{}", base_lbl, hidden_tag)
+                        };
+                        if q.is_empty() || lbl.to_ascii_lowercase().contains(&q) {
+                            if ui.selectable_label(false, lbl).clicked() {
+                                open_bottom_tab = Some(tab);
+                            }
+                        }
+                    }
+
+                    // Core actions
                     for (id, label) in [
                         ("verify", lang.tr("Сборка: Проверить проект", "Build: Verify Project")),
                         ("upload", lang.tr("Сборка: Прошить устройство", "Build: Flash Device")),
                         ("settings", lang.tr("Открыть настройки (Ctrl+,)", "Open Settings (Ctrl+,)")),
+                        ("panels_cfg", lang.tr("Настройки: Панели и видимость элементов", "Settings: Panels & Visibility")),
                         ("mcp", lang.tr("AI / MCP: Настройки и конфиг", "AI / MCP: Settings & Config")),
-                        ("terminal", lang.tr("Вид: Открыть Терминал / AI CLI", "View: Open Terminal / AI CLI")),
-                        ("pinout", lang.tr("Вид: Распиновка плат", "View: Pinout Viewer")),
-                        ("plotter", lang.tr("Вид: Serial Plotter", "View: Serial Plotter")),
                         ("lang_ru", "Language: Русский"),
                         ("lang_en", "Language: English"),
                     ] {
@@ -3038,6 +3282,14 @@ impl FerroApp {
             });
 
         self.show_command_palette = open;
+        if let Some(tab) = open_sidebar_tab {
+            self.activate_sidebar_tab(tab);
+            self.show_command_palette = false;
+        }
+        if let Some(tab) = open_bottom_tab {
+            self.activate_bottom_tab(tab);
+            self.show_command_palette = false;
+        }
         if let Some(tid) = run_theme {
             self.apply_theme(ctx, &tid);
             self.show_command_palette = false;
@@ -3055,22 +3307,14 @@ impl FerroApp {
             match a {
                 "verify" => self.trigger_verify_or_upload(false),
                 "upload" => self.trigger_verify_or_upload(true),
-                "settings" => self.settings_dialog.open = true,
+                "settings" => self.settings_dialog.open_with(&self.settings, None),
+                "panels_cfg" => {
+                    self.settings_dialog
+                        .open_with(&self.settings, Some(SettingsPage::Panels));
+                }
                 "mcp" => {
-                    self.settings_dialog.page = SettingsPage::McpAi;
-                    self.settings_dialog.open = true;
-                }
-                "terminal" => {
-                    self.bottom_open = true;
-                    self.bottom_tab = BottomTab::Terminal;
-                }
-                "pinout" => {
-                    self.bottom_open = true;
-                    self.bottom_tab = BottomTab::Pinout;
-                }
-                "plotter" => {
-                    self.bottom_open = true;
-                    self.bottom_tab = BottomTab::SerialPlotter;
+                    self.settings_dialog
+                        .open_with(&self.settings, Some(SettingsPage::McpAi));
                 }
                 "lang_ru" => self.set_language_pref(LanguagePreference::Ru),
                 "lang_en" => self.set_language_pref(LanguagePreference::En),
@@ -3110,7 +3354,7 @@ impl eframe::App for FerroApp {
             self.palette_query.clear();
         }
         if settings_key {
-            self.settings_dialog.open = !self.settings_dialog.open;
+            self.settings_dialog.toggle_with(&self.settings);
         }
         if lsp_key {
             self.request_lsp_completions();
@@ -3129,7 +3373,7 @@ impl eframe::App for FerroApp {
         self.ui_code_editor(ctx);
         self.ui_command_palette(ctx);
 
-        // Render `dpxrs-ws`-style searchable multi-page Settings view on top
+        // Render `dpxrs-ws`-style searchable multi-page Settings view on top (Apply / Save / Cancel)
         let mcp_running = self.mcp_bridge.is_some();
         let mcp_reqs = self
             .mcp_bridge
@@ -3139,27 +3383,18 @@ impl eframe::App for FerroApp {
         let actions = show_settings_view(
             ctx,
             &mut self.settings_dialog,
-            &mut self.settings,
+            &self.settings,
             &self.extensions,
             self.lang,
             &self.palette,
             mcp_running,
             mcp_reqs,
         );
+        if let Some(committed) = actions.commit_draft {
+            self.commit_settings_draft(ctx, committed);
+        }
         if actions.close {
             self.settings_dialog.open = false;
-        }
-        if let Some(tid) = actions.apply_theme {
-            self.apply_theme(ctx, &tid);
-        }
-        if let Some(pref) = actions.set_lang {
-            self.set_language_pref(pref);
-        }
-        if actions.settings_changed {
-            let _ = self.settings.save();
-        }
-        if actions.restart_mcp_bridge {
-            self.restart_mcp_bridge();
         }
         if actions.copy_mcp_config {
             self.copy_mcp_config_to_clipboard(ctx);
@@ -3197,11 +3432,6 @@ impl eframe::App for FerroApp {
                 self.open_file_in_tab(&path);
                 self.settings_dialog.open = false;
             }
-        }
-        if let Some((pid, en)) = actions.toggle_plugin {
-            self.settings.set_plugin_enabled(&pid, en);
-            let _ = self.settings.save();
-            self.reload_extensions(ctx);
         }
         if let Some(p) = actions.open_file {
             self.open_file_in_tab(&p);

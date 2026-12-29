@@ -15,6 +15,7 @@ pub enum SettingsPage {
     General,
     LanguageUi,
     Themes,
+    Panels,
     Editor,
     Lsp,
     Hardware,
@@ -39,7 +40,7 @@ const PAGES: &[PageMeta] = &[
         ru: "Общие",
         en: "General",
         is_child: false,
-        keywords: "общие general язык language тема theme интерфейс ui настройки settings",
+        keywords: "общие general язык language тема theme интерфейс ui настройки settings панели panels",
     },
     PageMeta {
         page: SettingsPage::LanguageUi,
@@ -54,6 +55,13 @@ const PAGES: &[PageMeta] = &[
         en: "Color Themes",
         is_child: true,
         keywords: "тема theme dark light dracula nord tokyo vscode json импорт цвета colors",
+    },
+    PageMeta {
+        page: SettingsPage::Panels,
+        ru: "Панели и элементы",
+        en: "Panels & Visibility",
+        is_child: true,
+        keywords: "панели panels левая нижняя sidebar dock видимость visibility скрыть показать hide show serial терминал terminal плоттер plotter распиновка pinout библиотеки libraries платы boards",
     },
     PageMeta {
         page: SettingsPage::Editor,
@@ -115,34 +123,27 @@ const PAGES: &[PageMeta] = &[
 
 pub struct SettingsActions {
     pub close: bool,
-    pub apply_theme: Option<String>,
-    pub set_lang: Option<LanguagePreference>,
+    /// User clicked Apply or Save — commit the entire draft into live settings and persist to disk.
+    pub commit_draft: Option<AppSettings>,
     pub reload_extensions: bool,
     pub import_theme_json: bool,
     pub install_plugin_json: bool,
     pub scaffold_plugin: Option<String>,
-    pub toggle_plugin: Option<(String, bool)>,
     pub open_file: Option<PathBuf>,
-    pub restart_mcp_bridge: bool,
     pub copy_mcp_config: bool,
-    pub settings_changed: bool,
 }
 
 impl Default for SettingsActions {
     fn default() -> Self {
         Self {
             close: false,
-            apply_theme: None,
-            set_lang: None,
+            commit_draft: None,
             reload_extensions: false,
             import_theme_json: false,
             install_plugin_json: false,
             scaffold_plugin: None,
-            toggle_plugin: None,
             open_file: None,
-            restart_mcp_bridge: false,
             copy_mcp_config: false,
-            settings_changed: false,
         }
     }
 }
@@ -153,27 +154,97 @@ pub struct SettingsDialogState {
     pub search: String,
     pub new_plugin_id: String,
     pub mcp_port_text: String,
+    /// Pending draft edited during a settings visit (`dpxrs-ws` model: nothing commits until Apply/Save).
+    pub draft: AppSettings,
 }
 
 impl SettingsDialogState {
-    pub fn new(mcp_port: u16) -> Self {
+    pub fn new(current: &AppSettings) -> Self {
         Self {
             open: false,
             page: SettingsPage::LanguageUi,
             search: String::new(),
             new_plugin_id: "my-ferro-plugin".to_string(),
-            mcp_port_text: mcp_port.to_string(),
+            mcp_port_text: current.mcp_port.to_string(),
+            draft: current.clone(),
         }
+    }
+
+    pub fn open_with(&mut self, current: &AppSettings, page: Option<SettingsPage>) {
+        if !self.open {
+            self.draft = current.clone();
+            self.mcp_port_text = current.mcp_port.to_string();
+        }
+        if let Some(p) = page {
+            self.page = p;
+        }
+        self.open = true;
+    }
+
+    pub fn toggle_with(&mut self, current: &AppSettings) {
+        if self.open {
+            self.open = false;
+        } else {
+            self.open_with(current, None);
+        }
+    }
+
+    pub fn sync_port_into_draft(&mut self) {
+        if let Ok(p) = self.mcp_port_text.trim().parse::<u16>() {
+            if p >= 1024 {
+                self.draft.mcp_port = p;
+            }
+        }
+    }
+
+    pub fn is_dirty(&self, live: &AppSettings) -> bool {
+        self.draft != *live
     }
 }
 
-/// Renders the `dpxrs-ws`-style Settings view (floating card or full-window expanded mode,
-/// left 2-level searchable SectionTree with match count pills, right SettingCards & SettingRows).
+fn page_has_edits(page: SettingsPage, draft: &AppSettings, live: &AppSettings) -> bool {
+    match page {
+        SettingsPage::General => {
+            draft.language_pref != live.language_pref
+                || draft.active_theme_id != live.active_theme_id
+                || draft.panels != live.panels
+        }
+        SettingsPage::LanguageUi => draft.language_pref != live.language_pref,
+        SettingsPage::Themes => draft.active_theme_id != live.active_theme_id,
+        SettingsPage::Panels => draft.panels != live.panels,
+        SettingsPage::Editor => {
+            (draft.editor_font_size - live.editor_font_size).abs() > f32::EPSILON
+                || draft.lsp_enabled != live.lsp_enabled
+        }
+        SettingsPage::Lsp => draft.lsp_enabled != live.lsp_enabled,
+        SettingsPage::Hardware => {
+            draft.default_baud != live.default_baud
+                || draft.auto_reconnect_serial != live.auto_reconnect_serial
+                || draft.ssh_profiles != live.ssh_profiles
+        }
+        SettingsPage::SerialPlotter => {
+            draft.default_baud != live.default_baud
+                || draft.auto_reconnect_serial != live.auto_reconnect_serial
+        }
+        SettingsPage::RemoteSsh => draft.ssh_profiles != live.ssh_profiles,
+        SettingsPage::Plugins => draft.disabled_plugins != live.disabled_plugins,
+        SettingsPage::McpAi => {
+            draft.mcp_enabled != live.mcp_enabled || draft.mcp_port != live.mcp_port
+        }
+        SettingsPage::About => false,
+    }
+}
+
+/// Renders the `dpxrs-ws`-style Settings view with:
+/// - Floating card OR full-window expanded mode
+/// - Left 2-level searchable SectionTree with match-count capsules & edited dots
+/// - Right SettingCards & SettingRows
+/// - Bottom Apply / Save / Cancel action bar (pending draft until committed!)
 #[allow(clippy::too_many_arguments)]
 pub fn show_settings_view(
     ctx: &egui::Context,
     state: &mut SettingsDialogState,
-    settings: &mut AppSettings,
+    live_settings: &AppSettings,
     extensions: &ExtensionRegistry,
     lang: UiLanguage,
     palette: &UiPalette,
@@ -185,9 +256,12 @@ pub fn show_settings_view(
         return actions;
     }
 
+    state.sync_port_into_draft();
+    let dirty = state.is_dirty(live_settings);
+
     let screen = ctx.screen_rect();
     let forced_expand = screen.width() < 1040.0 || screen.height() < 620.0;
-    let expanded = settings.settings_expanded || forced_expand;
+    let expanded = state.draft.settings_expanded || forced_expand;
 
     // Dimmed backdrop behind floating card
     if !expanded {
@@ -210,7 +284,7 @@ pub fn show_settings_view(
     } else {
         let size = Vec2::new(
             (screen.width() - 120.0).clamp(840.0, 1140.0),
-            (screen.height() - 110.0).clamp(520.0, 740.0),
+            (screen.height() - 100.0).clamp(540.0, 760.0),
         );
         Rect::from_center_size(screen.center(), size)
     };
@@ -222,15 +296,15 @@ pub fn show_settings_view(
     };
 
     let header_h = 48.0_f32;
+    let footer_h = 50.0_f32;
     let tree_w = 248.0_f32;
-    let body_h = (card_rect.height() - header_h - 1.0).max(200.0);
+    let body_h = (card_rect.height() - header_h - footer_h - 2.0).max(180.0);
     let right_w = (card_rect.width() - tree_w - 1.0).max(320.0);
 
     egui::Area::new(egui::Id::new("settings_surface"))
         .fixed_pos(card_rect.min)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
-            // Paint card background & shadow cleanly across exact card_rect
             let painter = ui.painter();
             if !expanded {
                 let shadow = egui::Shadow {
@@ -243,8 +317,9 @@ pub fn show_settings_view(
             }
             painter.rect_filled(card_rect, rounding, palette.bg_window);
 
-            // Header background
-            let header_rect = Rect::from_min_size(card_rect.min, Vec2::new(card_rect.width(), header_h));
+            // Header bar background
+            let header_rect =
+                Rect::from_min_size(card_rect.min, Vec2::new(card_rect.width(), header_h));
             painter.rect_filled(
                 header_rect,
                 CornerRadius {
@@ -255,23 +330,31 @@ pub fn show_settings_view(
                 },
                 palette.bg_toolbar,
             );
+
+            // Footer bar background
+            let footer_rect = Rect::from_min_size(
+                Pos2::new(card_rect.left(), card_rect.bottom() - footer_h),
+                Vec2::new(card_rect.width(), footer_h),
+            );
+            painter.rect_filled(
+                footer_rect,
+                CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: rounding.sw,
+                    se: rounding.se,
+                },
+                palette.bg_toolbar,
+            );
+
             // Left tree column background
             let tree_rect = Rect::from_min_size(
                 Pos2::new(card_rect.left(), card_rect.top() + header_h + 1.0),
                 Vec2::new(tree_w, body_h),
             );
-            painter.rect_filled(
-                tree_rect,
-                CornerRadius {
-                    nw: 0,
-                    ne: 0,
-                    sw: rounding.sw,
-                    se: 0,
-                },
-                palette.bg_panel,
-            );
+            painter.rect_filled(tree_rect, CornerRadius::ZERO, palette.bg_panel);
 
-            // Crisp divider lines
+            // Dividers
             painter.line_segment(
                 [
                     Pos2::new(card_rect.left(), card_rect.top() + header_h),
@@ -281,13 +364,18 @@ pub fn show_settings_view(
             );
             painter.line_segment(
                 [
-                    Pos2::new(card_rect.left() + tree_w, card_rect.top() + header_h),
-                    Pos2::new(card_rect.left() + tree_w, card_rect.bottom()),
+                    Pos2::new(card_rect.left(), footer_rect.top()),
+                    Pos2::new(card_rect.right(), footer_rect.top()),
                 ],
                 Stroke::new(1.0_f32, palette.border),
             );
-
-            // Outer border
+            painter.line_segment(
+                [
+                    Pos2::new(card_rect.left() + tree_w, card_rect.top() + header_h),
+                    Pos2::new(card_rect.left() + tree_w, footer_rect.top()),
+                ],
+                Stroke::new(1.0_f32, palette.border),
+            );
             painter.rect_stroke(
                 card_rect,
                 rounding,
@@ -295,7 +383,7 @@ pub fn show_settings_view(
                 egui::StrokeKind::Inside,
             );
 
-            // 1. Header UI (strictly bounded to header_rect)
+            // 1. Header UI
             let mut header_ui = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(header_rect.shrink2(Vec2::new(12.0, 6.0)))
@@ -353,19 +441,19 @@ pub fn show_settings_view(
                     false,
                     true,
                     None,
-                    lang.tr("Закрыть", "Close"),
+                    lang.tr("Закрыть без сохранения", "Close without saving"),
                 )
                 .clicked()
                 {
                     actions.close = true;
                 }
                 if !forced_expand {
-                    let exp_icon = if settings.settings_expanded {
+                    let exp_icon = if state.draft.settings_expanded {
                         Icon::Collapse
                     } else {
                         Icon::Expand
                     };
-                    let tip = if settings.settings_expanded {
+                    let tip = if state.draft.settings_expanded {
                         lang.tr("Свернуть в карточку", "Restore floating card")
                     } else {
                         lang.tr("Развернуть на всё окно", "Expand to full window")
@@ -373,22 +461,21 @@ pub fn show_settings_view(
                     if icon_button_sized(ui, exp_icon, 28.0, palette, false, true, None, tip)
                         .clicked()
                     {
-                        settings.settings_expanded = !settings.settings_expanded;
-                        actions.settings_changed = true;
+                        state.draft.settings_expanded = !state.draft.settings_expanded;
                     }
                 }
             });
 
-            // 2. Left SectionTree UI (explicit TOP_DOWN layout inside tree_rect!)
+            // 2. Left SectionTree UI
             let mut tree_ui = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(tree_rect.shrink2(Vec2::new(10.0, 10.0)))
                     .layout(Layout::top_down(Align::Min)),
             );
             tree_ui.spacing_mut().item_spacing.y = 2.0;
-            show_section_tree(&mut tree_ui, state, lang, palette);
+            show_section_tree(&mut tree_ui, state, live_settings, lang, palette);
 
-            // 3. Right Page UI (explicit TOP_DOWN layout inside page_rect!)
+            // 3. Right Page UI
             let page_rect = Rect::from_min_size(
                 Pos2::new(card_rect.left() + tree_w + 1.0, card_rect.top() + header_h + 1.0),
                 Vec2::new(right_w, body_h),
@@ -407,7 +494,6 @@ pub fn show_settings_view(
                     show_page_content(
                         ui,
                         state,
-                        settings,
                         extensions,
                         lang,
                         palette,
@@ -416,6 +502,77 @@ pub fn show_settings_view(
                         &mut actions,
                     );
                 });
+
+            // 4. Bottom Action Footer (dpxrs-ws style: Reset | Cancel | Apply | Save)
+            let mut footer_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(footer_rect.shrink2(Vec2::new(16.0, 8.0)))
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            if dirty {
+                let (dot_rect, _) =
+                    footer_ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                footer_ui
+                    .painter()
+                    .circle_filled(dot_rect.center(), 3.5, palette.accent);
+                footer_ui.label(
+                    RichText::new(lang.tr(
+                        "Есть несохранённые изменения",
+                        "Unsaved changes",
+                    ))
+                    .small()
+                    .color(palette.accent),
+                );
+                footer_ui.add_space(8.0);
+                if footer_ui
+                    .button(lang.tr("Сбросить", "Reset"))
+                    .clicked()
+                {
+                    state.draft = live_settings.clone();
+                    state.mcp_port_text = live_settings.mcp_port.to_string();
+                }
+            } else {
+                footer_ui.label(
+                    RichText::new(lang.tr(
+                        "Все изменения применены",
+                        "All changes saved",
+                    ))
+                    .small()
+                    .color(palette.text_muted),
+                );
+            }
+
+            footer_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+
+                // Primary Save button (Apply + Save + Close)
+                let save_btn = egui::Button::new(
+                    RichText::new(lang.tr("Сохранить", "Save"))
+                        .strong()
+                        .color(Color32::from_rgb(16, 18, 22)),
+                )
+                .fill(palette.accent)
+                .min_size(Vec2::new(96.0, 30.0));
+                if ui.add(save_btn).clicked() {
+                    actions.commit_draft = Some(state.draft.clone());
+                    actions.close = true;
+                }
+
+                // Apply button (Apply + Save, stay in Settings)
+                let apply_btn = egui::Button::new(lang.tr("Применить", "Apply"))
+                    .min_size(Vec2::new(92.0, 30.0));
+                if ui.add_enabled(dirty, apply_btn).clicked() {
+                    actions.commit_draft = Some(state.draft.clone());
+                }
+
+                // Cancel button (Discard draft & close)
+                let cancel_btn = egui::Button::new(lang.tr("Отмена", "Cancel"))
+                    .min_size(Vec2::new(82.0, 30.0));
+                if ui.add(cancel_btn).clicked() {
+                    state.draft = live_settings.clone();
+                    actions.close = true;
+                }
+            });
         });
 
     actions
@@ -435,6 +592,7 @@ fn match_count(meta: &PageMeta, needle: &str) -> usize {
 fn show_section_tree(
     ui: &mut Ui,
     state: &mut SettingsDialogState,
+    live_settings: &AppSettings,
     lang: UiLanguage,
     palette: &UiPalette,
 ) {
@@ -449,6 +607,7 @@ fn show_section_tree(
                 let hits = match_count(meta, &needle);
                 let dimmed = !needle.is_empty() && hits == 0;
                 let selected = state.page == meta.page;
+                let edited = page_has_edits(meta.page, &state.draft, live_settings);
 
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, 34.0), Sense::click());
                 if resp.clicked() {
@@ -495,6 +654,7 @@ fn show_section_tree(
                         text_color,
                     );
 
+                    // Match count capsule OR `dpxrs-ws` edited dot!
                     if hits > 0 {
                         let cap = Rect::from_center_size(
                             Pos2::new(rect.right() - 16.0, rect.center().y),
@@ -510,6 +670,12 @@ fn show_section_tree(
                             egui::Align2::CENTER_CENTER,
                             hits.to_string(),
                             FontId::proportional(11.0),
+                            palette.accent,
+                        );
+                    } else if edited {
+                        ui.painter().circle_filled(
+                            Pos2::new(rect.right() - 14.0, rect.center().y),
+                            3.5,
                             palette.accent,
                         );
                     }
@@ -603,7 +769,6 @@ fn setting_row(
 fn show_page_content(
     ui: &mut Ui,
     state: &mut SettingsDialogState,
-    settings: &mut AppSettings,
     extensions: &ExtensionRegistry,
     lang: UiLanguage,
     palette: &UiPalette,
@@ -633,7 +798,7 @@ fn show_page_content(
                         |ui| {
                             egui::ComboBox::from_id_salt("settings_lang_combo")
                                 .width(170.0)
-                                .selected_text(settings.language_pref.label(lang))
+                                .selected_text(state.draft.language_pref.label(lang))
                                 .show_ui(ui, |ui| {
                                     for pref in [
                                         LanguagePreference::Auto,
@@ -642,12 +807,12 @@ fn show_page_content(
                                     ] {
                                         if ui
                                             .selectable_label(
-                                                settings.language_pref == pref,
+                                                state.draft.language_pref == pref,
                                                 pref.label(lang),
                                             )
                                             .clicked()
                                         {
-                                            actions.set_lang = Some(pref);
+                                            state.draft.language_pref = pref;
                                         }
                                     }
                                 });
@@ -657,11 +822,15 @@ fn show_page_content(
             );
 
             if state.page == SettingsPage::General {
-                show_themes_card(ui, settings, extensions, lang, palette, &needle, actions);
+                show_themes_card(ui, &mut state.draft, extensions, lang, palette, &needle, actions);
+                show_panels_cards(ui, &mut state.draft, lang, palette, &needle);
             }
         }
         SettingsPage::Themes => {
-            show_themes_card(ui, settings, extensions, lang, palette, &needle, actions);
+            show_themes_card(ui, &mut state.draft, extensions, lang, palette, &needle, actions);
+        }
+        SettingsPage::Panels => {
+            show_panels_cards(ui, &mut state.draft, lang, palette, &needle);
         }
         SettingsPage::Editor => {
             setting_card(
@@ -680,20 +849,18 @@ fn show_page_content(
                         ),
                         false,
                         |ui| {
-                            if ui
-                                .add(egui::Slider::new(&mut settings.editor_font_size, 10.0..=24.0))
-                                .changed()
-                            {
-                                actions.settings_changed = true;
-                            }
+                            ui.add(egui::Slider::new(
+                                &mut state.draft.editor_font_size,
+                                10.0..=24.0,
+                            ));
                         },
                     );
                 },
             );
-            show_lsp_card(ui, settings, lang, palette, &needle, actions);
+            show_lsp_card(ui, &mut state.draft, lang, palette, &needle);
         }
         SettingsPage::Lsp => {
-            show_lsp_card(ui, settings, lang, palette, &needle, actions);
+            show_lsp_card(ui, &mut state.draft, lang, palette, &needle);
         }
         SettingsPage::Hardware | SettingsPage::SerialPlotter => {
             setting_card(
@@ -714,19 +881,14 @@ fn show_page_content(
                         |ui| {
                             egui::ComboBox::from_id_salt("settings_baud")
                                 .width(120.0)
-                                .selected_text(settings.default_baud.to_string())
+                                .selected_text(state.draft.default_baud.to_string())
                                 .show_ui(ui, |ui| {
                                     for &r in STANDARD_BAUD_RATES {
-                                        if ui
-                                            .selectable_value(
-                                                &mut settings.default_baud,
-                                                r,
-                                                r.to_string(),
-                                            )
-                                            .clicked()
-                                        {
-                                            actions.settings_changed = true;
-                                        }
+                                        ui.selectable_value(
+                                            &mut state.draft.default_baud,
+                                            r,
+                                            r.to_string(),
+                                        );
                                     }
                                 });
                         },
@@ -745,26 +907,22 @@ fn show_page_content(
                         ),
                         false,
                         |ui| {
-                            if toggle_switch(
+                            toggle_switch(
                                 ui,
-                                &mut settings.auto_reconnect_serial,
+                                &mut state.draft.auto_reconnect_serial,
                                 palette.accent,
                                 palette.border,
-                            )
-                            .changed()
-                            {
-                                actions.settings_changed = true;
-                            }
+                            );
                         },
                     );
                 },
             );
             if state.page == SettingsPage::Hardware {
-                show_ssh_card(ui, settings, lang, palette, &needle, actions);
+                show_ssh_card(ui, &mut state.draft, lang, palette, &needle);
             }
         }
         SettingsPage::RemoteSsh => {
-            show_ssh_card(ui, settings, lang, palette, &needle, actions);
+            show_ssh_card(ui, &mut state.draft, lang, palette, &needle);
         }
         SettingsPage::Plugins => {
             setting_card(
@@ -846,7 +1004,7 @@ fn show_page_content(
                     let total = extensions.plugins.len();
                     for (idx, plugin) in extensions.plugins.iter().enumerate() {
                         let m = &plugin.manifest;
-                        let mut en = plugin.enabled;
+                        let mut en = state.draft.is_plugin_enabled(&m.id);
                         setting_row(
                             ui,
                             palette,
@@ -882,7 +1040,7 @@ fn show_page_content(
                                 if toggle_switch(ui, &mut en, palette.accent, palette.border)
                                     .changed()
                                 {
-                                    actions.toggle_plugin = Some((m.id.clone(), en));
+                                    state.draft.set_plugin_enabled(&m.id, en);
                                 }
                             },
                         );
@@ -910,17 +1068,12 @@ fn show_page_content(
                         ),
                         true,
                         |ui| {
-                            if toggle_switch(
+                            toggle_switch(
                                 ui,
-                                &mut settings.mcp_enabled,
+                                &mut state.draft.mcp_enabled,
                                 palette.accent,
                                 palette.border,
-                            )
-                            .changed()
-                            {
-                                actions.settings_changed = true;
-                                actions.restart_mcp_bridge = true;
-                            }
+                            );
                         },
                     );
 
@@ -935,26 +1088,8 @@ fn show_page_content(
                         ),
                         true,
                         |ui| {
-                            if icon_button_sized(
-                                ui,
-                                Icon::Refresh,
-                                26.0,
-                                palette,
-                                false,
-                                true,
-                                Some(palette.accent),
-                                lang.tr("Применить порт и перезапустить мост", "Apply port & restart bridge"),
-                            )
-                            .clicked()
-                            {
-                                if let Ok(p) = state.mcp_port_text.trim().parse::<u16>() {
-                                    settings.mcp_port = p;
-                                    actions.settings_changed = true;
-                                    actions.restart_mcp_bridge = true;
-                                }
-                            }
                             ui.add(
-                                TextEdit::singleline(&mut state.mcp_port_text).desired_width(80.0),
+                                TextEdit::singleline(&mut state.mcp_port_text).desired_width(86.0),
                             );
                         },
                     );
@@ -963,7 +1098,7 @@ fn show_page_content(
                     let status_text = if mcp_running {
                         format!(
                             "ONLINE — http://127.0.0.1:{}/mcp  ({}: {})",
-                            settings.mcp_port,
+                            state.draft.mcp_port,
                             lang.tr("запросов", "requests"),
                             mcp_requests
                         )
@@ -987,7 +1122,7 @@ fn show_page_content(
                         .filter(|p| p.is_file())
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "ferro".to_string());
-                    let mut cfg = generate_mcp_client_config(&ferro_cli, settings.mcp_port);
+                    let mut cfg = generate_mcp_client_config(&ferro_cli, state.draft.mcp_port);
 
                     ui.horizontal(|ui| {
                         ui.label(
@@ -1045,9 +1180,84 @@ fn show_page_content(
     }
 }
 
+fn show_panels_cards(
+    ui: &mut Ui,
+    draft: &mut AppSettings,
+    lang: UiLanguage,
+    palette: &UiPalette,
+    needle: &str,
+) {
+    ui.label(
+        RichText::new(lang.tr(
+            "Скрытые элементы исчезают с панелей, но их всегда можно открыть через поиск (Ctrl+Shift+P) — они временно появятся на своём месте до переключения на другую вкладку.",
+            "Hidden items are removed from the bars, but can still be opened anytime via Search (Ctrl+Shift+P) — they appear temporarily in place until you switch to another tab.",
+        ))
+        .small()
+        .color(palette.text_muted),
+    );
+    ui.add_space(10.0);
+
+    setting_card(
+        ui,
+        palette,
+        lang.tr("Левая панель (Activity Rail)", "Left Panel (Activity Rail)"),
+        |ui| {
+            let p = &mut draft.panels;
+            setting_row(ui, palette, needle, lang.tr("Подключённые платы", "Connected Devices"), lang.tr("Автопоиск COM-портов и UF2-дисков", "Auto-detect COM ports & UF2 drives"), true, |ui| {
+                toggle_switch(ui, &mut p.rail_devices, palette.accent, palette.border);
+            });
+            setting_row(ui, palette, needle, lang.tr("Файлы проекта", "Project Explorer"), lang.tr("Дерево файлов и шаблоны", "File tree & templates"), true, |ui| {
+                toggle_switch(ui, &mut p.rail_files, palette.accent, palette.border);
+            });
+            setting_row(ui, palette, needle, lang.tr("Менеджер библиотек", "Library Manager"), lang.tr("Библиотеки C++ (Arduino) и крейты Rust", "C++ Arduino libraries & Rust crates"), true, |ui| {
+                toggle_switch(ui, &mut p.rail_libraries, palette.accent, palette.border);
+            });
+            setting_row(ui, palette, needle, lang.tr("Тулчейны", "Toolchains"), lang.tr("rustc, cargo, arduino-cli, avrdude, таргеты", "rustc, cargo, arduino-cli, avrdude, targets"), true, |ui| {
+                toggle_switch(ui, &mut p.rail_toolchains, palette.accent, palette.border);
+            });
+            setting_row(ui, palette, needle, lang.tr("Плагины и сниппеты", "Plugins & Snippets"), lang.tr("Команды расширений и фрагменты кода", "Extension commands & snippets"), true, |ui| {
+                toggle_switch(ui, &mut p.rail_extensions, palette.accent, palette.border);
+            });
+            setting_row(ui, palette, needle, lang.tr("Raspberry Pi SSH / Debug", "Raspberry Pi SSH / Debug"), lang.tr("Удалённый деплой и SWD probe-rs RTT", "Remote SSH deploy & SWD probe-rs RTT"), false, |ui| {
+                toggle_switch(ui, &mut p.rail_remote_debug, palette.accent, palette.border);
+            });
+        },
+    );
+
+    setting_card(
+        ui,
+        palette,
+        lang.tr("Нижняя панель (Dock)", "Bottom Panel (Dock)"),
+        |ui| {
+            let p = &mut draft.panels;
+            setting_row(ui, palette, needle, "Serial Monitor", lang.tr("Консоль COM-порта", "Live COM port console"), true, |ui| {
+                toggle_switch(ui, &mut p.dock_serial, palette.accent, palette.border);
+            });
+            setting_row(ui, palette, needle, lang.tr("Терминал / AI CLI", "Terminal / AI CLI"), lang.tr("Встроенная оболочка с FERRO_MCP_URL", "Embedded shell with FERRO_MCP_URL"), true, |ui| {
+                toggle_switch(ui, &mut p.dock_terminal, palette.accent, palette.border);
+            });
+            setting_row(ui, palette, needle, "Serial Plotter", lang.tr("Графики данных с датчиков", "Real-time sensor waveform plotter"), true, |ui| {
+                toggle_switch(ui, &mut p.dock_plotter, palette.accent, palette.border);
+            });
+            setting_row(ui, palette, needle, lang.tr("Проблемы и ошибки", "Problems & Diagnostics"), lang.tr("Кликабельные ошибки компилятора и LSP", "Clickable compiler & LSP errors"), true, |ui| {
+                toggle_switch(ui, &mut p.dock_problems, palette.accent, palette.border);
+            });
+            setting_row(ui, palette, needle, lang.tr("Вывод сборки", "Build & Flash Output"), lang.tr("Логи arduino-cli, cargo, avrdude, UF2", "Build & flash process logs"), true, |ui| {
+                toggle_switch(ui, &mut p.dock_build_log, palette.accent, palette.border);
+            });
+            setting_row(ui, palette, needle, lang.tr("Распиновка плат", "Pinout Viewer"), lang.tr("Схемы Arduino Uno/Nano, Pico и RPi 40-pin", "Arduino Uno/Nano, Pico & RPi 40-pin diagrams"), true, |ui| {
+                toggle_switch(ui, &mut p.dock_pinout, palette.accent, palette.border);
+            });
+            setting_row(ui, palette, needle, lang.tr("Каталог плат", "Boards Catalog"), lang.tr("Таблица поддерживаемых контроллеров", "Supported microcontrollers catalog"), false, |ui| {
+                toggle_switch(ui, &mut p.dock_boards, palette.accent, palette.border);
+            });
+        },
+    );
+}
+
 fn show_themes_card(
     ui: &mut Ui,
-    settings: &AppSettings,
+    draft: &mut AppSettings,
     extensions: &ExtensionRegistry,
     lang: UiLanguage,
     palette: &UiPalette,
@@ -1065,8 +1275,8 @@ fn show_themes_card(
                 needle,
                 lang.tr("Активная тема", "Active Theme"),
                 lang.tr(
-                    "Мгновенно меняет цвета интерфейса и подсветки кода Rust / C++.",
-                    "Instantly updates UI palette and Rust / C++ syntax highlighting.",
+                    "Мгновенно меняет цвета интерфейса и подсветки кода Rust / C++ после нажатия «Применить» или «Сохранить».",
+                    "Updates UI palette and Rust / C++ syntax highlighting when you click Apply or Save.",
                 ),
                 false,
                 |ui| {
@@ -1087,19 +1297,19 @@ fn show_themes_card(
                     let active_name = extensions
                         .themes
                         .iter()
-                        .find(|t| t.id == settings.active_theme_id)
+                        .find(|t| t.id == draft.active_theme_id)
                         .map(|t| t.name.clone())
-                        .unwrap_or_else(|| settings.active_theme_id.clone());
+                        .unwrap_or_else(|| draft.active_theme_id.clone());
                     egui::ComboBox::from_id_salt("settings_theme_combo")
                         .width(190.0)
                         .selected_text(active_name)
                         .show_ui(ui, |ui| {
                             for t in &extensions.themes {
                                 if ui
-                                    .selectable_label(settings.active_theme_id == t.id, &t.name)
+                                    .selectable_label(draft.active_theme_id == t.id, &t.name)
                                     .clicked()
                                 {
-                                    actions.apply_theme = Some(t.id.clone());
+                                    draft.active_theme_id = t.id.clone();
                                 }
                             }
                         });
@@ -1121,11 +1331,10 @@ fn show_themes_card(
 
 fn show_lsp_card(
     ui: &mut Ui,
-    settings: &mut AppSettings,
+    draft: &mut AppSettings,
     lang: UiLanguage,
     palette: &UiPalette,
     needle: &str,
-    actions: &mut SettingsActions,
 ) {
     setting_card(
         ui,
@@ -1143,11 +1352,7 @@ fn show_lsp_card(
                 ),
                 false,
                 |ui| {
-                    if toggle_switch(ui, &mut settings.lsp_enabled, palette.accent, palette.border)
-                        .changed()
-                    {
-                        actions.settings_changed = true;
-                    }
+                    toggle_switch(ui, &mut draft.lsp_enabled, palette.accent, palette.border);
                 },
             );
         },
@@ -1156,19 +1361,18 @@ fn show_lsp_card(
 
 fn show_ssh_card(
     ui: &mut Ui,
-    settings: &mut AppSettings,
+    draft: &mut AppSettings,
     lang: UiLanguage,
     palette: &UiPalette,
     needle: &str,
-    actions: &mut SettingsActions,
 ) {
-    if settings.ssh_profiles.is_empty() {
-        settings.ssh_profiles.push(Default::default());
+    if draft.ssh_profiles.is_empty() {
+        draft.ssh_profiles.push(Default::default());
     }
-    let idx = settings
+    let idx = draft
         .active_ssh_profile
-        .min(settings.ssh_profiles.len() - 1);
-    let prof = &mut settings.ssh_profiles[idx];
+        .min(draft.ssh_profiles.len() - 1);
+    let prof = &mut draft.ssh_profiles[idx];
 
     setting_card(
         ui,
@@ -1176,14 +1380,10 @@ fn show_ssh_card(
         lang.tr("Профиль Raspberry Pi (SSH / SCP)", "Raspberry Pi Profile (SSH / SCP)"),
         |ui| {
             setting_row(ui, palette, needle, "Host / IP", "raspberrypi.local / 192.168.x.x", true, |ui| {
-                if ui.add(TextEdit::singleline(&mut prof.host).desired_width(210.0)).changed() {
-                    actions.settings_changed = true;
-                }
+                ui.add(TextEdit::singleline(&mut prof.host).desired_width(210.0));
             });
             setting_row(ui, palette, needle, "Username", "pi / ubuntu / root", true, |ui| {
-                if ui.add(TextEdit::singleline(&mut prof.username).desired_width(210.0)).changed() {
-                    actions.settings_changed = true;
-                }
+                ui.add(TextEdit::singleline(&mut prof.username).desired_width(210.0));
             });
             setting_row(
                 ui,
@@ -1193,12 +1393,7 @@ fn show_ssh_card(
                 "/home/pi/ferro-app",
                 true,
                 |ui| {
-                    if ui
-                        .add(TextEdit::singleline(&mut prof.remote_dir).desired_width(210.0))
-                        .changed()
-                    {
-                        actions.settings_changed = true;
-                    }
+                    ui.add(TextEdit::singleline(&mut prof.remote_dir).desired_width(210.0));
                 },
             );
             setting_row(
@@ -1212,16 +1407,12 @@ fn show_ssh_card(
                 ),
                 false,
                 |ui| {
-                    if toggle_switch(
+                    toggle_switch(
                         ui,
                         &mut prof.run_after_upload,
                         palette.accent,
                         palette.border,
-                    )
-                    .changed()
-                    {
-                        actions.settings_changed = true;
-                    }
+                    );
                 },
             );
         },
