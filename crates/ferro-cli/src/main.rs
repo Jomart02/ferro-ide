@@ -1,9 +1,10 @@
 use clap::{Parser, Subcommand};
 use ferro_core::{
-    board::board_catalog, DeviceConfidence, DeviceScanner, LineEnding, SerialMonitor,
-    ToolchainScanner,
+    board::board_catalog, detect_system_language, uf2, AppSettings, DeviceConfidence,
+    DeviceScanner, ExtensionRegistry, LineEnding, SerialMonitor, ToolchainScanner,
 };
 use std::io::{self, BufRead};
+use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
 
@@ -11,7 +12,7 @@ use std::time::Duration;
 #[command(
     name = "ferro",
     version,
-    about = "FerroIDE CLI — поиск Arduino / Raspberry Pi, диагностика тулчейнов и Serial Monitor"
+    about = "FerroIDE CLI — Arduino & Raspberry Pi scanner, UF2 flasher, toolchain doctor, plugins & Serial Monitor"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -20,21 +21,30 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Найти подключённые платы Arduino, Raspberry Pi (COM-порты и UF2-диски)
+    /// Scan connected Arduino / Raspberry Pi devices (COM ports & UF2 drives)
     Scan {
-        /// Вывести результат в формате JSON
         #[arg(long)]
         json: bool,
     },
-    /// Показать список всех поддерживаемых плат
+    /// List all supported boards (built-in + plugin custom boards)
     Boards,
-    /// Проверить установленные инструменты (rustc, cargo, arduino-cli, avrdude, probe-rs и др.)
+    /// Check installed toolchains (rustc, cargo, arduino-cli, avrdude, probe-rs, clangd, etc.)
     Doctor,
-    /// Открыть консольный Serial Monitor на указанном COM-порте
+    /// List loaded plugins and themes
+    Plugins,
+    /// Convert a 32-bit ELF binary into a Raspberry Pi Pico / Pico 2 UF2 file
+    Uf2 {
+        /// Path to input .elf file
+        elf: PathBuf,
+        /// Output .uf2 path (can be directly on RPI-RP2 / RP2350 drive)
+        out: PathBuf,
+        /// Target board id: rpi-pico (RP2040) or rpi-pico-2 (RP2350)
+        #[arg(short, long, default_value = "rpi-pico")]
+        board: String,
+    },
+    /// Open interactive Serial Monitor on a COM port
     Monitor {
-        /// Имя порта, например COM3 или /dev/ttyUSB0
         port: String,
-        /// Скорость передачи данных (бод)
         #[arg(short, long, default_value_t = 115200)]
         baud: u32,
     },
@@ -46,11 +56,14 @@ fn main() {
         Commands::Scan { json } => cmd_scan(json),
         Commands::Boards => cmd_boards(),
         Commands::Doctor => cmd_doctor(),
+        Commands::Plugins => cmd_plugins(),
+        Commands::Uf2 { elf, out, board } => cmd_uf2(&elf, &out, &board),
         Commands::Monitor { port, baud } => cmd_monitor(&port, baud),
     }
 }
 
 fn cmd_scan(as_json: bool) {
+    let lang = detect_system_language();
     let devices = DeviceScanner::scan_all();
     if as_json {
         println!(
@@ -61,12 +74,21 @@ fn cmd_scan(as_json: bool) {
     }
 
     if devices.is_empty() {
-        println!("Подключённые Arduino / Raspberry Pi устройства не найдены.");
-        println!("Подсказка: подключите плату по USB (для Raspberry Pi Pico в режиме прошивки зажмите кнопку BOOTSEL).");
+        println!(
+            "{}",
+            lang.tr(
+                "Подключённые Arduino / Raspberry Pi устройства не найдены.",
+                "No connected Arduino / Raspberry Pi devices found."
+            )
+        );
         return;
     }
 
-    println!("Найдено устройств: {}\n", devices.len());
+    println!(
+        "{}: {}\n",
+        lang.tr("Найдено устройств", "Detected devices"),
+        devices.len()
+    );
     for (idx, dev) in devices.iter().enumerate() {
         let badge = match dev.confidence {
             DeviceConfidence::Exact => "[EXACT]",
@@ -81,32 +103,31 @@ fn cmd_scan(as_json: bool) {
             dev.display_name
         );
         if let Some(vp) = dev.vid_pid_hex() {
-            println!("   VID:PID   : {}", vp);
+            println!("   VID:PID  : {}", vp);
         }
         if let Some(m) = &dev.manufacturer {
-            println!("   Производ. : {}", m);
-        }
-        if let Some(p) = &dev.product {
-            println!("   Продукт   : {}", p);
-        }
-        if let Some(sn) = &dev.serial_number {
-            println!("   Серийный  : {}", sn);
+            println!("   Vendor   : {}", m);
         }
         if let Some(board_id) = &dev.matched_board_id {
-            println!("   Board ID  : {}", board_id);
-        }
-        if let Some(note) = &dev.notes {
-            println!("   Инфо      : {}", note);
+            println!("   Board ID : {}", board_id);
         }
     }
 }
 
 fn cmd_boards() {
+    let settings = AppSettings::load();
+    let ext = ExtensionRegistry::load(&settings, None);
     let boards = board_catalog();
-    println!("Поддерживаемые платы FerroIDE (всего {}):\n", boards.len());
+    let custom = ext.enabled_custom_boards();
+
+    println!(
+        "FerroIDE Boards (built-in: {}, plugins: {}):\n",
+        boards.len(),
+        custom.len()
+    );
     println!(
         "{:<24} {:<34} {:<20} {:<24}",
-        "ID", "Плата", "Чип", "Rust target"
+        "ID", "Board", "MCU", "Rust target"
     );
     println!("{}", "-".repeat(104));
     for b in boards {
@@ -118,37 +139,101 @@ fn cmd_boards() {
             b.rust_target.unwrap_or("—")
         );
     }
+    for cb in custom {
+        println!(
+            "{:<24} {:<34} {:<20} {:<24}",
+            cb.id,
+            cb.name,
+            cb.mcu,
+            cb.rust_target.as_deref().unwrap_or("—")
+        );
+    }
 }
 
 fn cmd_doctor() {
+    let lang = detect_system_language();
     let report = ToolchainScanner::scan();
-    println!("FerroIDE Toolchain Doctor:\n");
+    println!(
+        "FerroIDE Toolchain Doctor (System UI Lang: {}):\n",
+        lang.code().to_uppercase()
+    );
     for tool in &report.tools {
         let status = if tool.is_available() { "OK  " } else { "MISS" };
         println!("[{}] {}", status, tool.kind.display_name());
         if let Some(path) = &tool.path {
-            println!("     Путь  : {}", path.display());
+            println!("     Path   : {}", path.display());
         } else {
-            println!("     Совет : {}", tool.kind.install_hint());
+            println!("     Hint   : {}", tool.kind.install_hint());
         }
         if let Some(ver) = &tool.version {
-            println!("     Версия: {}", ver);
+            println!("     Version: {}", ver);
         }
     }
-    println!("\nУстановленные Rust targets ({}):", report.rust_targets.len());
+    println!("\nInstalled Rust targets ({}):", report.rust_targets.len());
     for target in &report.rust_targets {
         println!("  - {}", target);
+    }
+}
+
+fn cmd_plugins() {
+    let settings = AppSettings::load();
+    let reg = ExtensionRegistry::load(&settings, None);
+    println!("Plugins dir : {}", AppSettings::user_plugins_dir().display());
+    println!("Themes dir  : {}\n", AppSettings::user_themes_dir().display());
+
+    println!("Loaded Plugins ({}):", reg.plugins.len());
+    for p in &reg.plugins {
+        let m = &p.manifest;
+        println!(
+            "  [{}] {} v{} ({}) — themes:{} boards:{} cmds:{} snippets:{}",
+            if p.enabled { "ON " } else { "OFF" },
+            m.name,
+            m.version,
+            m.id,
+            m.contributes.themes.len(),
+            m.contributes.boards.len(),
+            m.contributes.commands.len(),
+            m.contributes.snippets.len()
+        );
+    }
+
+    println!("\nAvailable Themes ({}):", reg.themes.len());
+    for t in &reg.themes {
+        let active = if t.id == settings.active_theme_id { "*" } else { " " };
+        println!("  {} {} ({})", active, t.name, t.id);
+    }
+}
+
+fn cmd_uf2(elf: &PathBuf, out: &PathBuf, board: &str) {
+    let family = uf2::family_id_for_board(board);
+    match uf2::convert_elf_file_to_uf2(elf, out, family) {
+        Ok(blocks) => {
+            println!(
+                "Converted {} -> {} ({} blocks, family 0x{:08X})",
+                elf.display(),
+                out.display(),
+                blocks,
+                family
+            );
+        }
+        Err(e) => {
+            eprintln!("UF2 conversion error: {}", e);
+            std::process::exit(1);
+        }
     }
 }
 
 fn cmd_monitor(port: &str, baud: u32) {
     let mut monitor = SerialMonitor::new();
     if let Err(err) = monitor.connect(port, baud) {
-        eprintln!("Ошибка: {}", err);
+        eprintln!("Error: {}", err);
         std::process::exit(1);
     }
 
-    println!("Serial Monitor запущен ({} @ {} бод). Введите строку и нажмите Enter для отправки (Ctrl+C для выхода).", port, baud);
+    println!(
+        "Serial Monitor connected ({} @ {} baud). Type and press Enter to send (Ctrl+C to exit).",
+        port, baud
+    );
 
     let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
     thread::spawn(move || {

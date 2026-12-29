@@ -1214,7 +1214,7 @@ dependencies = [
 
 [[package]]
 name = "ferro-cli"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "clap",
  "ferro-core",
@@ -1223,7 +1223,7 @@ dependencies = [
 
 [[package]]
 name = "ferro-core"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "dirs",
@@ -1237,7 +1237,7 @@ dependencies = [
 
 [[package]]
 name = "ferro-ide"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "eframe",
