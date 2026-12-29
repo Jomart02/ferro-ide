@@ -3804,18 +3804,26 @@ impl FerroApp {
                 }
             }
 
-            let avail_rows = ((ui.available_height() / (font_size * 1.35)).floor() as usize).max(24);
+            let avail_h = ui.available_height();
+            let avail_w = ui.available_width();
+            let mono_font = FontId::monospace(font_size);
+            let row_height = ui.fonts(|f| f.row_height(&mono_font)).max(1.0);
+            let editor_min_h = (avail_h - 4.0).max(120.0);
+            let avail_rows = ((editor_min_h - 8.0).max(row_height) / row_height)
+                .floor()
+                .max(1.0) as usize;
             let editor_id = egui::Id::new(("ferro_code_edit", self.active_tab));
             let pending_cursor = self.pending_cursor_char.take();
 
             ScrollArea::both()
                 .id_salt("code_editor_scroll")
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.horizontal_top(|ui| {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(gutter)
-                                    .font(FontId::monospace(font_size))
+                                    .font(mono_font.clone())
                                     .color(palette.text_muted),
                             )
                             .selectable(false),
@@ -3824,12 +3832,14 @@ impl FerroApp {
                             let job = highlight_code(text, code_lang, font_size, syntax_palette);
                             ui.fonts(|f| f.layout_job(job))
                         };
+                        let editor_w = (avail_w - 56.0).max(200.0);
                         let mut output = TextEdit::multiline(&mut tab.content)
                             .id(editor_id)
-                            .font(FontId::monospace(font_size))
+                            .font(mono_font)
                             .code_editor()
                             .desired_rows(avail_rows)
                             .desired_width(f32::INFINITY)
+                            .min_size(Vec2::new(editor_w, editor_min_h))
                             .lock_focus(true)
                             .layouter(&mut layouter)
                             .show(ui);
