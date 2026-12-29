@@ -40,6 +40,27 @@ pub enum Icon {
     Minus,
 }
 
+/// Custom vector brand logo for FerroIDE (replaces missing-glyph Unicode characters on Windows).
+pub fn brand_logo(ui: &mut Ui, palette: &UiPalette) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(6),
+            palette.accent.gamma_multiply(0.20),
+        );
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.2_f32, palette.accent),
+            egui::StrokeKind::Inside,
+        );
+        paint_icon(painter, rect.shrink(5.5), Icon::Bolt, palette.accent);
+    }
+    resp.on_hover_text("FerroIDE — Fast Rust & C++ Embedded Studio")
+}
+
 /// Crisp icon-only toolbar/action button with hover highlight and tooltip (zero text clutter).
 pub fn icon_button(
     ui: &mut Ui,

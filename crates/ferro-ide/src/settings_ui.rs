@@ -1,6 +1,9 @@
-use crate::icons::{icon_button, icon_button_sized, toggle_switch, Icon};
+use crate::icons::{icon_button_sized, toggle_switch, Icon};
 use crate::theme_ui::UiPalette;
-use egui::{Color32, CornerRadius, FontId, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2};
+use egui::{
+    Align, Color32, CornerRadius, FontId, Layout, Pos2, Rect, RichText, ScrollArea, Sense, Stroke,
+    TextEdit, Ui, Vec2,
+};
 use ferro_core::serial::STANDARD_BAUD_RATES;
 use ferro_core::{
     generate_mcp_client_config, AppSettings, ExtensionRegistry, LanguagePreference, UiLanguage,
@@ -183,10 +186,10 @@ pub fn show_settings_view(
     }
 
     let screen = ctx.screen_rect();
-    let forced_expand = screen.width() < 1100.0 || screen.height() < 640.0;
+    let forced_expand = screen.width() < 1040.0 || screen.height() < 620.0;
     let expanded = settings.settings_expanded || forced_expand;
 
-    // Dimmed backdrop behind floating card (like `dpxrs-ws` FloatingCard smoke)
+    // Dimmed backdrop behind floating card
     if !expanded {
         egui::Area::new(egui::Id::new("settings_backdrop"))
             .fixed_pos(screen.min)
@@ -195,7 +198,7 @@ pub fn show_settings_view(
             .show(ctx, |ui| {
                 let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
                 ui.painter()
-                    .rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 145));
+                    .rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 150));
                 if resp.clicked() {
                     actions.close = true;
                 }
@@ -206,8 +209,8 @@ pub fn show_settings_view(
         Rect::from_min_max(Pos2::new(screen.left(), screen.top() + 42.0), screen.max)
     } else {
         let size = Vec2::new(
-            (screen.width() - 96.0).clamp(840.0, 1180.0),
-            (screen.height() - 96.0).clamp(520.0, 760.0),
+            (screen.width() - 120.0).clamp(840.0, 1140.0),
+            (screen.height() - 110.0).clamp(520.0, 740.0),
         );
         Rect::from_center_size(screen.center(), size)
     };
@@ -215,178 +218,203 @@ pub fn show_settings_view(
     let rounding = if expanded {
         CornerRadius::ZERO
     } else {
-        CornerRadius::same(12)
+        CornerRadius::same(10)
     };
+
+    let header_h = 48.0_f32;
+    let tree_w = 248.0_f32;
+    let body_h = (card_rect.height() - header_h - 1.0).max(200.0);
+    let right_w = (card_rect.width() - tree_w - 1.0).max(320.0);
 
     egui::Area::new(egui::Id::new("settings_surface"))
         .fixed_pos(card_rect.min)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
-            ui.set_min_size(card_rect.size());
-            ui.set_max_size(card_rect.size());
+            // Paint card background & shadow cleanly across exact card_rect
+            let painter = ui.painter();
+            if !expanded {
+                let shadow = egui::Shadow {
+                    offset: [0, 12],
+                    blur: 32,
+                    spread: 2,
+                    color: Color32::from_black_alpha(135),
+                };
+                painter.add(shadow.as_shape(card_rect, rounding));
+            }
+            painter.rect_filled(card_rect, rounding, palette.bg_window);
 
-            egui::Frame::NONE
-                .fill(palette.bg_window)
-                .stroke(Stroke::new(1.0_f32, palette.border))
-                .corner_radius(rounding)
-                .shadow(if expanded {
-                    egui::Shadow::NONE
-                } else {
-                    egui::Shadow {
-                        offset: [0, 10],
-                        blur: 28,
-                        spread: 2,
-                        color: Color32::from_black_alpha(120),
+            // Header background
+            let header_rect = Rect::from_min_size(card_rect.min, Vec2::new(card_rect.width(), header_h));
+            painter.rect_filled(
+                header_rect,
+                CornerRadius {
+                    nw: rounding.nw,
+                    ne: rounding.ne,
+                    sw: 0,
+                    se: 0,
+                },
+                palette.bg_toolbar,
+            );
+            // Left tree column background
+            let tree_rect = Rect::from_min_size(
+                Pos2::new(card_rect.left(), card_rect.top() + header_h + 1.0),
+                Vec2::new(tree_w, body_h),
+            );
+            painter.rect_filled(
+                tree_rect,
+                CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: rounding.sw,
+                    se: 0,
+                },
+                palette.bg_panel,
+            );
+
+            // Crisp divider lines
+            painter.line_segment(
+                [
+                    Pos2::new(card_rect.left(), card_rect.top() + header_h),
+                    Pos2::new(card_rect.right(), card_rect.top() + header_h),
+                ],
+                Stroke::new(1.0_f32, palette.border),
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(card_rect.left() + tree_w, card_rect.top() + header_h),
+                    Pos2::new(card_rect.left() + tree_w, card_rect.bottom()),
+                ],
+                Stroke::new(1.0_f32, palette.border),
+            );
+
+            // Outer border
+            painter.rect_stroke(
+                card_rect,
+                rounding,
+                Stroke::new(1.0_f32, palette.border),
+                egui::StrokeKind::Inside,
+            );
+
+            // 1. Header UI (strictly bounded to header_rect)
+            let mut header_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(header_rect.shrink2(Vec2::new(12.0, 6.0)))
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            header_ui.spacing_mut().item_spacing.x = 8.0;
+            if icon_button_sized(
+                &mut header_ui,
+                Icon::Back,
+                28.0,
+                palette,
+                false,
+                true,
+                None,
+                lang.tr("Закрыть настройки (Esc)", "Close settings (Esc)"),
+            )
+            .clicked()
+            {
+                actions.close = true;
+            }
+            header_ui.label(
+                RichText::new(lang.tr("Настройки", "Settings"))
+                    .strong()
+                    .size(15.5),
+            );
+            header_ui.add_space(16.0);
+            let search_resp = header_ui.add(
+                TextEdit::singleline(&mut state.search)
+                    .desired_width(280.0)
+                    .hint_text(lang.tr("Поиск по параметрам...", "Search settings...")),
+            );
+            if !state.search.is_empty()
+                && icon_button_sized(
+                    &mut header_ui,
+                    Icon::Close,
+                    24.0,
+                    palette,
+                    false,
+                    true,
+                    None,
+                    lang.tr("Очистить поиск", "Clear search"),
+                )
+                .clicked()
+            {
+                state.search.clear();
+                search_resp.request_focus();
+            }
+
+            header_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if icon_button_sized(
+                    ui,
+                    Icon::Close,
+                    28.0,
+                    palette,
+                    false,
+                    true,
+                    None,
+                    lang.tr("Закрыть", "Close"),
+                )
+                .clicked()
+                {
+                    actions.close = true;
+                }
+                if !forced_expand {
+                    let exp_icon = if settings.settings_expanded {
+                        Icon::Collapse
+                    } else {
+                        Icon::Expand
+                    };
+                    let tip = if settings.settings_expanded {
+                        lang.tr("Свернуть в карточку", "Restore floating card")
+                    } else {
+                        lang.tr("Развернуть на всё окно", "Expand to full window")
+                    };
+                    if icon_button_sized(ui, exp_icon, 28.0, palette, false, true, None, tip)
+                        .clicked()
+                    {
+                        settings.settings_expanded = !settings.settings_expanded;
+                        actions.settings_changed = true;
                     }
-                })
-                .show(ui, |ui| {
-                    ui.set_min_size(card_rect.size());
-                    ui.set_max_size(card_rect.size());
+                }
+            });
 
-                    // Header bar
-                    egui::Frame::NONE
-                        .fill(palette.bg_toolbar)
-                        .inner_margin(egui::Margin::symmetric(14, 10))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                if icon_button(
-                                    ui,
-                                    Icon::Back,
-                                    palette,
-                                    false,
-                                    true,
-                                    None,
-                                    lang.tr("Закрыть настройки (Esc)", "Close settings (Esc)"),
-                                )
-                                .clicked()
-                                {
-                                    actions.close = true;
-                                }
-                                ui.label(
-                                    RichText::new(lang.tr("Настройки", "Settings"))
-                                        .strong()
-                                        .size(16.0),
-                                );
+            // 2. Left SectionTree UI (explicit TOP_DOWN layout inside tree_rect!)
+            let mut tree_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(tree_rect.shrink2(Vec2::new(10.0, 10.0)))
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            tree_ui.spacing_mut().item_spacing.y = 2.0;
+            show_section_tree(&mut tree_ui, state, lang, palette);
 
-                                ui.add_space(12.0);
-                                // Global settings search field
-                                ui.horizontal(|ui| {
-                                    let resp = ui.add(
-                                        TextEdit::singleline(&mut state.search)
-                                            .desired_width(280.0)
-                                            .hint_text(lang.tr(
-                                                "Поиск по параметрам...",
-                                                "Search settings...",
-                                            )),
-                                    );
-                                    if !state.search.is_empty()
-                                        && icon_button_sized(
-                                            ui,
-                                            Icon::Close,
-                                            24.0,
-                                            palette,
-                                            false,
-                                            true,
-                                            None,
-                                            lang.tr("Очистить поиск", "Clear search"),
-                                        )
-                                        .clicked()
-                                    {
-                                        state.search.clear();
-                                        resp.request_focus();
-                                    }
-                                });
-
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if icon_button(
-                                            ui,
-                                            Icon::Close,
-                                            palette,
-                                            false,
-                                            true,
-                                            None,
-                                            lang.tr("Закрыть", "Close"),
-                                        )
-                                        .clicked()
-                                        {
-                                            actions.close = true;
-                                        }
-                                        if !forced_expand {
-                                            let exp_icon = if settings.settings_expanded {
-                                                Icon::Collapse
-                                            } else {
-                                                Icon::Expand
-                                            };
-                                            let tip = if settings.settings_expanded {
-                                                lang.tr("Свернуть в карточку", "Restore floating card")
-                                            } else {
-                                                lang.tr("Развернуть на всё окно", "Expand to full window")
-                                            };
-                                            if icon_button(
-                                                ui,
-                                                exp_icon,
-                                                palette,
-                                                false,
-                                                true,
-                                                None,
-                                                tip,
-                                            )
-                                            .clicked()
-                                            {
-                                                settings.settings_expanded =
-                                                    !settings.settings_expanded;
-                                                actions.settings_changed = true;
-                                            }
-                                        }
-                                    },
-                                );
-                            });
-                        });
-
-                    ui.separator();
-
-                    // Main 2-column body: Left SectionTree (256px) + Right Page
-                    let body_h = (card_rect.height() - 58.0).max(200.0);
-                    ui.horizontal_top(|ui| {
-                        // Left SectionTree column
-                        egui::Frame::NONE
-                            .fill(palette.bg_panel)
-                            .inner_margin(egui::Margin::symmetric(10, 12))
-                            .show(ui, |ui| {
-                                ui.set_width(248.0);
-                                ui.set_min_height(body_h);
-                                show_section_tree(ui, state, lang, palette);
-                            });
-
-                        ui.separator();
-
-                        // Right page content
-                        let page_w = (card_rect.width() - 284.0).max(340.0);
-                        ScrollArea::vertical()
-                            .id_salt("settings_page_scroll")
-                            .max_height(body_h)
-                            .show(ui, |ui| {
-                                ui.set_width(page_w);
-                                egui::Frame::NONE
-                                    .inner_margin(egui::Margin::symmetric(22, 16))
-                                    .show(ui, |ui| {
-                                        ui.set_max_width(820.0);
-                                        show_page_content(
-                                            ui,
-                                            state,
-                                            settings,
-                                            extensions,
-                                            lang,
-                                            palette,
-                                            mcp_running,
-                                            mcp_requests,
-                                            &mut actions,
-                                        );
-                                    });
-                            });
-                    });
+            // 3. Right Page UI (explicit TOP_DOWN layout inside page_rect!)
+            let page_rect = Rect::from_min_size(
+                Pos2::new(card_rect.left() + tree_w + 1.0, card_rect.top() + header_h + 1.0),
+                Vec2::new(right_w, body_h),
+            );
+            let mut page_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(page_rect.shrink2(Vec2::new(24.0, 16.0)))
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            ScrollArea::vertical()
+                .id_salt("settings_page_scroll")
+                .auto_shrink([false, false])
+                .show(&mut page_ui, |ui| {
+                    ui.set_max_width(780.0);
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                    show_page_content(
+                        ui,
+                        state,
+                        settings,
+                        extensions,
+                        lang,
+                        palette,
+                        mcp_running,
+                        mcp_requests,
+                        &mut actions,
+                    );
                 });
         });
 
@@ -414,16 +442,15 @@ fn show_section_tree(
 
     ScrollArea::vertical()
         .id_salt("settings_tree_scroll")
+        .auto_shrink([false, false])
         .show(ui, |ui| {
+            let row_w = ui.available_width();
             for meta in PAGES {
                 let hits = match_count(meta, &needle);
                 let dimmed = !needle.is_empty() && hits == 0;
                 let selected = state.page == meta.page;
 
-                let (rect, resp) = ui.allocate_exact_size(
-                    Vec2::new(ui.available_width(), 34.0),
-                    Sense::click(),
-                );
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, 34.0), Sense::click());
                 if resp.clicked() {
                     state.page = meta.page;
                 }
@@ -449,13 +476,13 @@ fn show_section_tree(
                         );
                     }
 
-                    let indent = if meta.is_child { 30.0 } else { 14.0 };
+                    let indent = if meta.is_child { 28.0 } else { 14.0 };
                     let text_color = if selected {
                         palette.text_primary
                     } else if dimmed {
                         palette.text_muted.gamma_multiply(0.45)
                     } else if meta.is_child {
-                        palette.text_primary.gamma_multiply(0.85)
+                        palette.text_primary.gamma_multiply(0.84)
                     } else {
                         palette.text_primary
                     };
@@ -468,7 +495,6 @@ fn show_section_tree(
                         text_color,
                     );
 
-                    // Match count pill capsule (exact `dpxrs-ws` SectionTree detail!)
                     if hits > 0 {
                         let cap = Rect::from_center_size(
                             Pos2::new(rect.right() - 16.0, rect.center().y),
@@ -498,23 +524,27 @@ fn setting_card(
     heading: &str,
     add_contents: impl FnOnce(&mut Ui),
 ) {
-    ui.label(
-        RichText::new(heading)
-            .strong()
-            .size(13.5)
-            .color(palette.accent),
-    );
-    ui.add_space(6.0);
-    egui::Frame::NONE
-        .fill(palette.bg_card)
-        .stroke(Stroke::new(1.0_f32, palette.border))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(egui::Margin::symmetric(14, 12))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            add_contents(ui);
-        });
-    ui.add_space(16.0);
+    ui.vertical(|ui| {
+        ui.label(
+            RichText::new(heading)
+                .strong()
+                .size(13.5)
+                .color(palette.accent),
+        );
+        ui.add_space(6.0);
+        egui::Frame::NONE
+            .fill(palette.bg_card)
+            .stroke(Stroke::new(1.0_f32, palette.border))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(ui.available_width());
+                    add_contents(ui);
+                });
+            });
+        ui.add_space(16.0);
+    });
 }
 
 fn setting_row(
@@ -523,6 +553,7 @@ fn setting_row(
     needle: &str,
     title: &str,
     description: &str,
+    show_divider: bool,
     control: impl FnOnce(&mut Ui),
 ) {
     let matched = !needle.is_empty()
@@ -534,26 +565,38 @@ fn setting_row(
         egui::Frame::NONE
             .fill(palette.accent.gamma_multiply(0.10))
             .corner_radius(CornerRadius::same(5))
-            .inner_margin(egui::Margin::symmetric(6, 5))
+            .inner_margin(egui::Margin::symmetric(6, 6))
     } else {
-        egui::Frame::NONE.inner_margin(egui::Margin::symmetric(2, 5))
+        egui::Frame::NONE.inner_margin(egui::Margin::symmetric(2, 6))
     };
 
     frame.show(ui, |ui| {
+        let total_w = ui.available_width();
+        let text_w = (total_w - 230.0).max(180.0);
         ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.set_max_width((ui.available_width() - 220.0).max(200.0));
-                ui.label(RichText::new(title).strong().size(13.5));
-                if !description.is_empty() {
-                    ui.label(RichText::new(description).small().color(palette.text_muted));
-                }
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(text_w, 0.0),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.label(RichText::new(title).strong().size(13.5));
+                    if !description.is_empty() {
+                        ui.label(
+                            RichText::new(description)
+                                .size(12.0)
+                                .color(palette.text_muted),
+                        );
+                    }
+                },
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 control(ui);
             });
         });
     });
-    ui.separator();
+
+    if show_divider {
+        ui.separator();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -586,6 +629,7 @@ fn show_page_content(
                             "По умолчанию определяется из системы: Русский для RU-локали, Английский для остальных.",
                             "Auto-detected from OS locale: Russian for RU locales, English for all others.",
                         ),
+                        false,
                         |ui| {
                             egui::ComboBox::from_id_salt("settings_lang_combo")
                                 .width(170.0)
@@ -634,6 +678,7 @@ fn show_page_content(
                             "Размер моноширинного шрифта для Rust и C++ кода (px).",
                             "Monospace font size for Rust and C++ code (px).",
                         ),
+                        false,
                         |ui| {
                             if ui
                                 .add(egui::Slider::new(&mut settings.editor_font_size, 10.0..=24.0))
@@ -665,6 +710,7 @@ fn show_page_content(
                             "Используется при подключении к неизвестному порту.",
                             "Used when connecting to an unrecognized serial port.",
                         ),
+                        true,
                         |ui| {
                             egui::ComboBox::from_id_salt("settings_baud")
                                 .width(120.0)
@@ -672,7 +718,11 @@ fn show_page_content(
                                 .show_ui(ui, |ui| {
                                     for &r in STANDARD_BAUD_RATES {
                                         if ui
-                                            .selectable_value(&mut settings.default_baud, r, r.to_string())
+                                            .selectable_value(
+                                                &mut settings.default_baud,
+                                                r,
+                                                r.to_string(),
+                                            )
                                             .clicked()
                                         {
                                             actions.settings_changed = true;
@@ -690,9 +740,10 @@ fn show_page_content(
                             "Auto-reconnect Serial after flashing",
                         ),
                         lang.tr(
-                            "Временно освобождает COM-порт перед прошивкой и автоматически открывает его снова после успеха.",
-                            "Releases COM port during flashing and automatically reconnects when upload succeeds.",
+                            "Временно освобождает COM-порт перед прошивкой и открывает снова после успеха.",
+                            "Releases COM port during flashing and reconnects automatically on success.",
                         ),
+                        false,
                         |ui| {
                             if toggle_switch(
                                 ui,
@@ -725,9 +776,10 @@ fn show_page_content(
                 ),
                 |ui| {
                     ui.horizontal(|ui| {
-                        if icon_button(
+                        if icon_button_sized(
                             ui,
                             Icon::Download,
+                            28.0,
                             palette,
                             false,
                             true,
@@ -738,9 +790,10 @@ fn show_page_content(
                         {
                             actions.install_plugin_json = true;
                         }
-                        if icon_button(
+                        if icon_button_sized(
                             ui,
                             Icon::Refresh,
+                            28.0,
                             palette,
                             false,
                             true,
@@ -754,12 +807,13 @@ fn show_page_content(
                         ui.separator();
                         ui.add(
                             TextEdit::singleline(&mut state.new_plugin_id)
-                                .desired_width(180.0)
+                                .desired_width(190.0)
                                 .hint_text("my-plugin-id"),
                         );
-                        if icon_button(
+                        if icon_button_sized(
                             ui,
                             Icon::FilePlus,
+                            28.0,
                             palette,
                             false,
                             true,
@@ -777,6 +831,7 @@ fn show_page_content(
                             }
                         }
                     });
+                    ui.add_space(4.0);
                     ui.label(
                         RichText::new(format!(
                             "{}: {}",
@@ -788,7 +843,8 @@ fn show_page_content(
                     );
                     ui.separator();
 
-                    for plugin in &extensions.plugins {
+                    let total = extensions.plugins.len();
+                    for (idx, plugin) in extensions.plugins.iter().enumerate() {
                         let m = &plugin.manifest;
                         let mut en = plugin.enabled;
                         setting_row(
@@ -804,6 +860,7 @@ fn show_page_content(
                                 m.contributes.commands.len(),
                                 m.contributes.snippets.len()
                             ),
+                            idx + 1 < total,
                             |ui| {
                                 if let Some(src) = &plugin.source_path {
                                     if icon_button_sized(
@@ -851,6 +908,7 @@ fn show_page_content(
                             "Позволяет нейросетям и AI CLI (Antigravity, Claude, Cursor, Codex) видеть код, Serial-вывод, платы и управлять IDE в реальном времени.",
                             "Lets AI agents & CLIs (Antigravity, Claude, Cursor, Codex) see live code, Serial output, boards and control FerroIDE in real time.",
                         ),
+                        true,
                         |ui| {
                             if toggle_switch(
                                 ui,
@@ -875,6 +933,7 @@ fn show_page_content(
                             "Адрес http://127.0.0.1:<порт>/mcp и переменная FERRO_MCP_URL во встроенном терминале.",
                             "Endpoint http://127.0.0.1:<port>/mcp and FERRO_MCP_URL in the embedded terminal.",
                         ),
+                        true,
                         |ui| {
                             if icon_button_sized(
                                 ui,
@@ -895,21 +954,21 @@ fn show_page_content(
                                 }
                             }
                             ui.add(
-                                TextEdit::singleline(&mut state.mcp_port_text)
-                                    .desired_width(80.0),
+                                TextEdit::singleline(&mut state.mcp_port_text).desired_width(80.0),
                             );
                         },
                     );
 
+                    ui.add_space(4.0);
                     let status_text = if mcp_running {
                         format!(
-                            "● ONLINE — http://127.0.0.1:{}/mcp  ({}: {})",
+                            "ONLINE — http://127.0.0.1:{}/mcp  ({}: {})",
                             settings.mcp_port,
                             lang.tr("запросов", "requests"),
                             mcp_requests
                         )
                     } else {
-                        lang.tr("○ Остановлен", "○ Stopped").to_string()
+                        lang.tr("Остановлен", "Stopped").to_string()
                     };
                     ui.label(
                         RichText::new(status_text)
@@ -954,7 +1013,7 @@ fn show_page_content(
                             actions.copy_mcp_config = true;
                         }
                     });
-
+                    ui.add_space(4.0);
                     ui.add(
                         TextEdit::multiline(&mut cfg)
                             .font(FontId::monospace(12.0))
@@ -967,12 +1026,10 @@ fn show_page_content(
         }
         SettingsPage::About => {
             setting_card(ui, palette, "FerroIDE v1.0.0", |ui| {
-                ui.label(
-                    RichText::new(lang.tr(
-                        "Быстрая нативная Embedded IDE на Rust (egui/eframe) для Arduino, Raspberry Pi, ESP32 и STM32 — с поддержкой Rust и C++, плагинами, темами и встроенным MCP-сервером для ИИ.",
-                        "Fast native Embedded IDE in Rust (egui/eframe) for Arduino, Raspberry Pi, ESP32, and STM32 — with Rust & C++ support, VS Code-style plugins/themes, and built-in AI MCP server.",
-                    )),
-                );
+                ui.label(RichText::new(lang.tr(
+                    "Быстрая нативная Embedded IDE на Rust (egui/eframe) для Arduino, Raspberry Pi, ESP32 и STM32 — с поддержкой Rust и C++, плагинами, темами и встроенным MCP-сервером для ИИ.",
+                    "Fast native Embedded IDE in Rust (egui/eframe) for Arduino, Raspberry Pi, ESP32, and STM32 — with Rust & C++ support, VS Code-style plugins/themes, and built-in AI MCP server.",
+                )));
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(format!(
@@ -1011,6 +1068,7 @@ fn show_themes_card(
                     "Мгновенно меняет цвета интерфейса и подсветки кода Rust / C++.",
                     "Instantly updates UI palette and Rust / C++ syntax highlighting.",
                 ),
+                false,
                 |ui| {
                     if icon_button_sized(
                         ui,
@@ -1047,6 +1105,7 @@ fn show_themes_card(
                         });
                 },
             );
+            ui.add_space(4.0);
             ui.label(
                 RichText::new(format!(
                     "{}: {}",
@@ -1082,6 +1141,7 @@ fn show_lsp_card(
                     "Автодополнение по Ctrl+Space и живые диагностики ошибок без перезапуска.",
                     "Autocomplete via Ctrl+Space and live inline diagnostics.",
                 ),
+                false,
                 |ui| {
                     if toggle_switch(ui, &mut settings.lsp_enabled, palette.accent, palette.border)
                         .changed()
@@ -1115,12 +1175,12 @@ fn show_ssh_card(
         palette,
         lang.tr("Профиль Raspberry Pi (SSH / SCP)", "Raspberry Pi Profile (SSH / SCP)"),
         |ui| {
-            setting_row(ui, palette, needle, "Host / IP", "raspberrypi.local / 192.168.x.x", |ui| {
+            setting_row(ui, palette, needle, "Host / IP", "raspberrypi.local / 192.168.x.x", true, |ui| {
                 if ui.add(TextEdit::singleline(&mut prof.host).desired_width(210.0)).changed() {
                     actions.settings_changed = true;
                 }
             });
-            setting_row(ui, palette, needle, "Username", "pi / ubuntu / root", |ui| {
+            setting_row(ui, palette, needle, "Username", "pi / ubuntu / root", true, |ui| {
                 if ui.add(TextEdit::singleline(&mut prof.username).desired_width(210.0)).changed() {
                     actions.settings_changed = true;
                 }
@@ -1131,6 +1191,7 @@ fn show_ssh_card(
                 needle,
                 lang.tr("Удалённая папка", "Remote directory"),
                 "/home/pi/ferro-app",
+                true,
                 |ui| {
                     if ui
                         .add(TextEdit::singleline(&mut prof.remote_dir).desired_width(210.0))
@@ -1149,6 +1210,7 @@ fn show_ssh_card(
                     "Автоматически компилировать и запускать бинарник на Raspberry Pi.",
                     "Automatically build and run the binary on Raspberry Pi over SSH.",
                 ),
+                false,
                 |ui| {
                     if toggle_switch(
                         ui,

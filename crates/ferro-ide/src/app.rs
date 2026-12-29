@@ -1,5 +1,5 @@
 use crate::highlight::highlight_code;
-use crate::icons::{icon_button, icon_button_sized, rail_button, Icon};
+use crate::icons::{brand_logo, icon_button, icon_button_sized, rail_button, Icon};
 use crate::pinout_ui::{show_pinout_viewer, PinoutBoard};
 use crate::plotter_ui::show_serial_plotter;
 use crate::settings_ui::{show_settings_view, SettingsDialogState, SettingsPage};
@@ -1123,18 +1123,17 @@ impl FerroApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    // Left: Compact Brand + Icon-Only Action Buttons
-                    ui.label(
-                        RichText::new("◆")
-                            .size(16.0)
-                            .color(palette.accent),
-                    );
+                    ui.spacing_mut().item_spacing.x = 5.0;
+
+                    // Left: Crisp vector FerroIDE Logo + uniform 28x28 Icon-Only Action Buttons
+                    brand_logo(ui, &palette);
                     ui.add_space(4.0);
 
                     let busy = self.build_rx.is_some();
-                    if icon_button(
+                    if icon_button_sized(
                         ui,
                         Icon::Check,
+                        28.0,
                         &palette,
                         false,
                         !busy,
@@ -1145,9 +1144,10 @@ impl FerroApp {
                     {
                         self.trigger_verify_or_upload(false);
                     }
-                    if icon_button(
+                    if icon_button_sized(
                         ui,
                         Icon::Bolt,
+                        28.0,
                         &palette,
                         false,
                         !busy,
@@ -1162,9 +1162,10 @@ impl FerroApp {
                     ui.separator();
 
                     // Icon-only New Project popup
-                    let new_btn = icon_button(
+                    let new_btn = icon_button_sized(
                         ui,
                         Icon::FilePlus,
+                        28.0,
                         &palette,
                         false,
                         true,
@@ -1198,9 +1199,10 @@ impl FerroApp {
                         },
                     );
 
-                    if icon_button(
+                    if icon_button_sized(
                         ui,
                         Icon::Folder,
+                        28.0,
                         &palette,
                         false,
                         true,
@@ -1211,9 +1213,10 @@ impl FerroApp {
                     {
                         self.open_folder_dialog();
                     }
-                    if icon_button(
+                    if icon_button_sized(
                         ui,
                         Icon::File,
+                        28.0,
                         &palette,
                         false,
                         true,
@@ -1224,9 +1227,10 @@ impl FerroApp {
                     {
                         self.open_file_dialog();
                     }
-                    if icon_button(
+                    if icon_button_sized(
                         ui,
                         Icon::Save,
+                        28.0,
                         &palette,
                         false,
                         true,
@@ -1240,10 +1244,10 @@ impl FerroApp {
 
                     ui.separator();
 
-                    // Center Command Palette trigger pill (Zed/VS Code style)
+                    // Center Command Palette trigger pill (exact 28px height matching icon buttons)
                     let pill_w = (ui.available_width() - 510.0).clamp(160.0, 320.0);
                     let (pill_rect, pill_resp) =
-                        ui.allocate_exact_size(Vec2::new(pill_w, 26.0), egui::Sense::click());
+                        ui.allocate_exact_size(Vec2::new(pill_w, 28.0), egui::Sense::click());
                     ui.painter().rect_filled(
                         pill_rect,
                         CornerRadius::same(7),
@@ -1280,11 +1284,13 @@ impl FerroApp {
                         self.palette_query.clear();
                     }
 
-                    // Right: Hardware target selectors + Refresh + MCP + Settings icons
+                    // Right: Hardware target selectors + Refresh + MCP + Settings icons (uniform 28x28)
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icon_button(
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if icon_button_sized(
                             ui,
                             Icon::Settings,
+                            28.0,
                             &palette,
                             self.settings_dialog.open,
                             true,
@@ -1298,9 +1304,10 @@ impl FerroApp {
 
                         // Live MCP Bridge icon button
                         let mcp_online = self.mcp_bridge.is_some();
-                        if icon_button(
+                        if icon_button_sized(
                             ui,
                             Icon::Sparkle,
+                            28.0,
                             &palette,
                             self.settings_dialog.open
                                 && self.settings_dialog.page == SettingsPage::McpAi,
@@ -1327,9 +1334,10 @@ impl FerroApp {
                             self.settings_dialog.open = true;
                         }
 
-                        if icon_button(
+                        if icon_button_sized(
                             ui,
                             Icon::Refresh,
+                            28.0,
                             &palette,
                             false,
                             true,
