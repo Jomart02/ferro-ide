@@ -16,18 +16,14 @@
 
 ---
 
-## Why FerroIDE?
+## Highlights
 
-| Feature | Arduino IDE 2 | **FerroIDE** |
-|---|---|---|
-| UI Engine | Electron / Chromium | **Native Rust + GPU (`egui` / `eframe`)** |
-| Binary Size | ~600+ MB | **~8.5 MB** single native executable |
-| Cold Startup | Several seconds | **Instant (~100 ms)**, background scanners |
-| Languages | C++ (`.ino`) only | **Rust + C++ (`.rs`, `.ino`, `.cpp`)** |
-| C/C++ libs in Rust | — | **Auto FFI Bridge (`build.rs` + `cc` + `src/ffi/`) + native Rust crate hints** |
-| Raspberry Pi Pico / Pico 2 | Third-party cores | **Built-in pure-Rust ELF → UF2 converter + auto BOOTSEL drive detection** |
-| AI / LLM Integration | None | **Built-in MCP Server + Live IDE Bridge** (AI sees live code, Serial, errors & can flash!) |
-| Customization | Limited | **`.json` themes, `ferro-plugin.json` extensions, configurable panels & 22 hotkeys** |
+- **Native & Lightweight** — written in Rust with GPU-accelerated `egui` / `eframe` (~8.5 MB executable, ~100 ms cold startup).
+- **First-Class Rust & C++** — write `.rs`, `.ino`, and `.cpp` projects side by side with full hardware detection and live diagnostics.
+- **Built-in Pure-Rust ELF → UF2** — flash Raspberry Pi Pico / Pico 2 directly in `BOOTSEL` mode with zero external tools.
+- **C/C++ → Rust FFI Bridge** — attach C/C++ libraries to Rust projects automatically (`build.rs` + `cc` + `src/ffi/`) with native `embedded-hal` crate hints.
+- **AI-Ready via MCP** — built-in Model Context Protocol server + Live IDE Bridge lets AI agents inspect code, Serial logs, diagnostics, and flash boards in real time.
+- **Extensible Workbench** — `.json` color themes, `ferro-plugin.json` extensions, configurable panels, and 22 rebindable shortcuts.
 
 ---
 
