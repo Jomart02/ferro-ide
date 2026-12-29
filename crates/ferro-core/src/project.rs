@@ -199,6 +199,28 @@ void loop() {
         main_file_name: "src/main.rs",
         files: &[
             (
+                "rust-toolchain.toml",
+                r#"[toolchain]
+channel = "nightly"
+components = ["rust-src"]
+"#,
+            ),
+            (
+                ".cargo/config.toml",
+                r#"[build]
+target = "avr-none"
+
+[target.avr-none]
+linker = "avr-gcc"
+rustflags = [
+    "-C", "target-cpu=atmega328p",
+]
+
+[unstable]
+build-std = ["core"]
+"#,
+            ),
+            (
                 "Cargo.toml",
                 r#"[package]
 name = "ferro-avr-blink"

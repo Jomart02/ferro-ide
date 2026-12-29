@@ -171,18 +171,46 @@ fn run_rust_pipeline(
                 (toolchains.path_of(ToolKind::Avrdude), elf.as_deref())
             {
                 let (mcu, prog, baud) = avrdude_params(&req.board_id);
+                let conf_path = avrdude
+                    .parent()
+                    .and_then(|bin| bin.parent())
+                    .map(|root| root.join("etc").join("avrdude.conf"))
+                    .filter(|p| p.is_file());
                 let flash_arg = format!("flash:w:{}:e", elf_path.display());
-                let args = vec![
-                    "-v".to_string(),
-                    format!("-p{}", mcu),
-                    format!("-c{}", prog),
-                    format!("-P{}", port),
-                    format!("-b{}", baud),
-                    "-D".to_string(),
-                    "-U".to_string(),
-                    flash_arg,
-                ];
-                return run_command_streaming(avrdude, &args, Some(&req.project_dir), tx);
+
+                let build_avrdude_args = |b: u32| {
+                    let mut a = Vec::new();
+                    if let Some(c) = &conf_path {
+                        a.push(format!("-C{}", c.display()));
+                    }
+                    a.push("-v".to_string());
+                    a.push(format!("-p{}", mcu));
+                    a.push(format!("-c{}", prog));
+                    a.push(format!("-P{}", port));
+                    a.push(format!("-b{}", b));
+                    a.push("-D".to_string());
+                    a.push("-U".to_string());
+                    a.push(flash_arg.clone());
+                    a
+                };
+
+                if run_command_streaming(avrdude, &build_avrdude_args(baud), Some(&req.project_dir), tx) {
+                    return true;
+                }
+                // Automatic fallback for Arduino Nano Old Bootloader (57600 baud)
+                if req.board_id == "arduino-nano" && baud == 115200 {
+                    let _ = tx.send(RunnerEvent::Stdout(
+                        "115200 baud did not sync — retrying Arduino Nano Old Bootloader (57600 baud)..."
+                            .into(),
+                    ));
+                    return run_command_streaming(
+                        avrdude,
+                        &build_avrdude_args(57600),
+                        Some(&req.project_dir),
+                        tx,
+                    );
+                }
+                return false;
             }
             if toolchains.path_of(ToolKind::Ravedude).is_some() {
                 return run_command_streaming(
