@@ -2403,393 +2403,446 @@ impl FerroApp {
                 });
                 ui.separator();
 
+                let body_rect = ui.available_rect_before_wrap();
+                ui.allocate_rect(body_rect, egui::Sense::hover());
+                let mut body_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(body_rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                body_ui.set_clip_rect(body_rect);
+
                 match self.bottom_tab {
-                    BottomTab::SerialMonitor => self.ui_serial_monitor(ui),
-                    BottomTab::Terminal => self.ui_embedded_terminal(ctx, ui),
+                    BottomTab::SerialMonitor => self.ui_serial_monitor(&mut body_ui, body_rect),
+                    BottomTab::Terminal => self.ui_embedded_terminal(ctx, &mut body_ui, body_rect),
                     BottomTab::SerialPlotter => show_serial_plotter(
-                        ui,
+                        &mut body_ui,
                         &mut self.plotter,
                         self.lang,
                         &self.palette,
                         &mut self.plotter_demo_phase,
                     ),
-                    BottomTab::Problems => self.ui_problems_panel(ui),
-                    BottomTab::BuildLog => self.ui_build_log(ui),
+                    BottomTab::Problems => self.ui_problems_panel(&mut body_ui, body_rect),
+                    BottomTab::BuildLog => self.ui_build_log(&mut body_ui, body_rect),
                     BottomTab::Pinout => {
-                        show_pinout_viewer(ui, &mut self.pinout_board, self.lang, &self.palette)
+                        show_pinout_viewer(&mut body_ui, &mut self.pinout_board, self.lang, &self.palette)
                     }
-                    BottomTab::BoardsCatalog => self.ui_boards_catalog(ui),
+                    BottomTab::BoardsCatalog => self.ui_boards_catalog(&mut body_ui),
                 }
             });
     }
 
-    fn ui_embedded_terminal(&mut self, ctx: &egui::Context, ui: &mut Ui) {
+    fn ui_embedded_terminal(&mut self, ctx: &egui::Context, ui: &mut Ui, rect: egui::Rect) {
         let lang = self.lang;
         let palette = self.palette;
 
-        ui.horizontal(|ui| {
-            if icon_button_sized(
-                ui,
-                Icon::Refresh,
-                26.0,
-                &palette,
-                false,
-                true,
-                None,
-                lang.tr("Перезапустить терминал", "Restart terminal shell"),
-            )
-            .clicked()
-            {
+        let top_h = 30.0_f32;
+        let bot_h = 30.0_f32;
+        let gap = 5.0_f32;
+
+        let top_rect = egui::Rect::from_min_size(rect.min, Vec2::new(rect.width(), top_h));
+        let bot_rect = egui::Rect::from_min_size(
+            egui::Pos2::new(rect.left(), rect.bottom() - bot_h),
+            Vec2::new(rect.width(), bot_h),
+        );
+        let log_rect = egui::Rect::from_min_max(
+            egui::Pos2::new(rect.left(), top_rect.bottom() + gap),
+            egui::Pos2::new(rect.right(), (bot_rect.top() - gap).max(top_rect.bottom() + gap + 20.0)),
+        );
+
+        let mut top_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(top_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        if icon_button_sized(
+            &mut top_ui,
+            Icon::Refresh,
+            26.0,
+            &palette,
+            false,
+            true,
+            None,
+            lang.tr("Перезапустить терминал", "Restart terminal shell"),
+        )
+        .clicked()
+        {
+            let _ = self
+                .terminal
+                .start(self.project_root.as_deref(), self.settings.mcp_port);
+        }
+        if icon_button_sized(
+            &mut top_ui,
+            Icon::Trash,
+            26.0,
+            &palette,
+            false,
+            true,
+            None,
+            lang.tr("Очистить терминал", "Clear terminal"),
+        )
+        .clicked()
+        {
+            self.terminal.clear();
+        }
+        if icon_button_sized(
+            &mut top_ui,
+            Icon::Copy,
+            26.0,
+            &palette,
+            false,
+            true,
+            Some(palette.accent),
+            lang.tr(
+                "Скопировать MCP JSON для подключения AI CLI (Claude / Cursor / Antigravity / Codex)",
+                "Copy MCP JSON config for AI CLI (Claude / Cursor / Antigravity / Codex)",
+            ),
+        )
+        .clicked()
+        {
+            self.copy_mcp_config_to_clipboard(ctx);
+        }
+        top_ui.separator();
+        top_ui.label(
+            RichText::new(format!(
+                "{} | FERRO_MCP_URL=http://127.0.0.1:{}/mcp",
+                self.terminal.shell_name(),
+                self.settings.mcp_port
+            ))
+            .small()
+            .weak(),
+        );
+
+        ui.painter().rect_filled(log_rect, CornerRadius::same(4), palette.bg_editor);
+        ui.painter().rect_stroke(
+            log_rect,
+            CornerRadius::same(4),
+            Stroke::new(1.0_f32, palette.border),
+            egui::StrokeKind::Inside,
+        );
+        let lines = self.terminal.snapshot_lines();
+        let mut log_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(log_rect.shrink2(Vec2::new(8.0, 4.0)))
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        ScrollArea::vertical()
+            .id_salt("term_scroll")
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show(&mut log_ui, |ui| {
+                for line in &lines {
+                    let color = if line.starts_with("$ ") {
+                        palette.accent
+                    } else if line.starts_with("[err]") {
+                        Color32::from_rgb(245, 115, 110)
+                    } else if line.starts_with("[FerroIDE") {
+                        Color32::from_rgb(100, 215, 145)
+                    } else {
+                        palette.text_primary
+                    };
+                    ui.label(RichText::new(line).font(FontId::monospace(12.5)).color(color));
+                }
+            });
+
+        let mut bot_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(bot_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        let input_w = (bot_rect.width() - 42.0).max(100.0);
+        let resp = bot_ui.add(
+            TextEdit::singleline(&mut self.terminal_input)
+                .desired_width(input_w)
+                .hint_text(lang.tr(
+                    "Команда CLI (ferro scan, cargo check, claude, codex, gemini...)",
+                    "Run any CLI (ferro scan, cargo check, claude, codex, gemini...)",
+                )),
+        );
+        let enter = resp.lost_focus() && bot_ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let send_click = icon_button_sized(
+            &mut bot_ui,
+            Icon::Send,
+            26.0,
+            &palette,
+            false,
+            true,
+            Some(palette.accent),
+            lang.tr("Выполнить команду (Enter)", "Execute command (Enter)"),
+        )
+        .clicked();
+
+        if (send_click || enter) && !self.terminal_input.trim().is_empty() {
+            let cmd = std::mem::take(&mut self.terminal_input);
+            if !self.terminal.is_running() {
                 let _ = self
                     .terminal
                     .start(self.project_root.as_deref(), self.settings.mcp_port);
             }
-            if icon_button_sized(
-                ui,
-                Icon::Trash,
-                26.0,
-                &palette,
-                false,
-                true,
-                None,
-                lang.tr("Очистить терминал", "Clear terminal"),
-            )
-            .clicked()
-            {
-                self.terminal.clear();
+            if let Err(e) = self.terminal.send_command(&cmd) {
+                self.status_message = e;
             }
-            if icon_button_sized(
-                ui,
-                Icon::Copy,
-                26.0,
-                &palette,
-                false,
-                true,
-                Some(palette.accent),
-                lang.tr(
-                    "Скопировать MCP JSON для подключения AI CLI (Claude / Cursor / Antigravity / Codex)",
-                    "Copy MCP JSON config for AI CLI (Claude / Cursor / Antigravity / Codex)",
-                ),
-            )
-            .clicked()
-            {
-                self.copy_mcp_config_to_clipboard(ctx);
-            }
-
-            ui.separator();
-            ui.label(
-                RichText::new(format!(
-                    "{} | FERRO_MCP_URL=http://127.0.0.1:{}/mcp",
-                    self.terminal.shell_name(),
-                    self.settings.mcp_port
-                ))
-                .small()
-                .weak(),
-            );
-        });
-
-        ui.add_space(4.0);
-        let log_h = (ui.available_height() - 40.0).max(52.0);
-        let lines = self.terminal.snapshot_lines();
-
-        egui::Frame::NONE
-            .fill(palette.bg_editor)
-            .stroke(Stroke::new(1.0_f32, palette.border))
-            .corner_radius(4.0)
-            .inner_margin(egui::Margin::symmetric(8, 5))
-            .show(ui, |ui| {
-                ScrollArea::vertical()
-                    .id_salt("term_scroll")
-                    .min_scrolled_height(log_h)
-                    .max_height(log_h)
-                    .auto_shrink([false, false])
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        for line in &lines {
-                            let color = if line.starts_with("$ ") {
-                                palette.accent
-                            } else if line.starts_with("[err]") {
-                                Color32::from_rgb(245, 115, 110)
-                            } else if line.starts_with("[FerroIDE") {
-                                Color32::from_rgb(100, 215, 145)
-                            } else {
-                                palette.text_primary
-                            };
-                            ui.label(RichText::new(line).font(FontId::monospace(12.5)).color(color));
-                        }
-                    });
-            });
-
-        ui.add_space(4.0);
-        let input_w = (ui.available_width() - 44.0).max(120.0);
-        ui.horizontal(|ui| {
-            let resp = ui.add(
-                TextEdit::singleline(&mut self.terminal_input)
-                    .desired_width(input_w)
-                    .hint_text(lang.tr(
-                        "Команда CLI (ferro scan, cargo check, claude, codex, gemini...)",
-                        "Run any CLI (ferro scan, cargo check, claude, codex, gemini...)",
-                    )),
-            );
-            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let send_click = icon_button_sized(
-                ui,
-                Icon::Send,
-                26.0,
-                &palette,
-                false,
-                true,
-                Some(palette.accent),
-                lang.tr("Выполнить команду (Enter)", "Execute command (Enter)"),
-            )
-            .clicked();
-
-            if (send_click || enter) && !self.terminal_input.trim().is_empty() {
-                let cmd = std::mem::take(&mut self.terminal_input);
-                if !self.terminal.is_running() {
-                    let _ = self
-                        .terminal
-                        .start(self.project_root.as_deref(), self.settings.mcp_port);
-                }
-                if let Err(e) = self.terminal.send_command(&cmd) {
-                    self.status_message = e;
-                }
-                resp.request_focus();
-            }
-        });
+            resp.request_focus();
+        }
     }
 
-    fn ui_serial_monitor(&mut self, ui: &mut Ui) {
+    fn ui_serial_monitor(&mut self, ui: &mut Ui, rect: egui::Rect) {
         let lang = self.lang;
         let palette = self.palette;
 
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                TextEdit::singleline(&mut self.serial_port_override)
-                    .desired_width(88.0)
-                    .hint_text("COM3"),
-            );
-            egui::ComboBox::from_id_salt("baud_combo")
-                .width(82.0)
-                .selected_text(self.serial_baud.to_string())
-                .show_ui(ui, |ui| {
-                    for &rate in STANDARD_BAUD_RATES {
-                        ui.selectable_value(&mut self.serial_baud, rate, rate.to_string());
-                    }
-                });
+        let top_h = 30.0_f32;
+        let bot_h = 30.0_f32;
+        let gap = 5.0_f32;
 
-            if self.serial.is_connected() {
-                if icon_button_sized(
-                    ui,
-                    Icon::Stop,
-                    26.0,
-                    &palette,
-                    false,
-                    true,
-                    Some(Color32::from_rgb(245, 115, 115)),
-                    lang.tr("Отключить Serial", "Disconnect Serial"),
-                )
-                .clicked()
-                {
-                    self.serial.disconnect();
+        let top_rect = egui::Rect::from_min_size(rect.min, Vec2::new(rect.width(), top_h));
+        let bot_rect = egui::Rect::from_min_size(
+            egui::Pos2::new(rect.left(), rect.bottom() - bot_h),
+            Vec2::new(rect.width(), bot_h),
+        );
+        let log_rect = egui::Rect::from_min_max(
+            egui::Pos2::new(rect.left(), top_rect.bottom() + gap),
+            egui::Pos2::new(rect.right(), (bot_rect.top() - gap).max(top_rect.bottom() + gap + 20.0)),
+        );
+
+        let mut top_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(top_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        top_ui.add(
+            TextEdit::singleline(&mut self.serial_port_override)
+                .desired_width(88.0)
+                .hint_text("COM3"),
+        );
+        egui::ComboBox::from_id_salt("baud_combo")
+            .width(82.0)
+            .selected_text(self.serial_baud.to_string())
+            .show_ui(&mut top_ui, |ui| {
+                for &rate in STANDARD_BAUD_RATES {
+                    ui.selectable_value(&mut self.serial_baud, rate, rate.to_string());
                 }
-                if icon_button_sized(
-                    ui,
-                    Icon::Reset,
-                    26.0,
-                    &palette,
-                    false,
-                    true,
-                    None,
-                    "DTR Reset",
-                )
-                .clicked()
-                {
-                    let _ = self.serial.pulse_dtr_reset();
-                }
-            } else if icon_button_sized(
-                ui,
-                Icon::Play,
+            });
+
+        if self.serial.is_connected() {
+            if icon_button_sized(
+                &mut top_ui,
+                Icon::Stop,
                 26.0,
                 &palette,
                 false,
                 true,
-                Some(Color32::from_rgb(100, 225, 140)),
-                lang.tr("Подключить Serial", "Connect Serial"),
+                Some(Color32::from_rgb(245, 115, 115)),
+                lang.tr("Отключить Serial", "Disconnect Serial"),
             )
             .clicked()
             {
-                let p = self.serial_port_override.trim().to_string();
-                if !p.is_empty() {
-                    if let Err(e) = self.serial.connect(&p, self.serial_baud) {
-                        self.status_message = e.to_string();
-                    }
-                }
+                self.serial.disconnect();
             }
-
             if icon_button_sized(
-                ui,
-                Icon::Trash,
+                &mut top_ui,
+                Icon::Reset,
                 26.0,
                 &palette,
                 false,
                 true,
                 None,
-                lang.tr("Очистить Serial", "Clear Serial"),
+                "DTR Reset",
             )
             .clicked()
             {
-                self.serial.clear();
-                self.serial_ingested_count = 0;
+                let _ = self.serial.pulse_dtr_reset();
             }
-
-            ui.checkbox(&mut self.serial_autoscroll, lang.tr("Автоскролл", "Auto"));
-            ui.checkbox(&mut self.serial_timestamps, lang.tr("Время", "Time"));
-            ui.label(
-                RichText::new(format!(
-                    "RX {}B · TX {}B",
-                    self.serial.rx_bytes(),
-                    self.serial.tx_bytes()
-                ))
-                .small()
-                .weak(),
-            );
-        });
-
-        ui.add_space(4.0);
-        let log_h = (ui.available_height() - 40.0).max(52.0);
-        let entries = self.serial.snapshot_logs();
-
-        egui::Frame::NONE
-            .fill(palette.bg_editor)
-            .stroke(Stroke::new(1.0_f32, palette.border))
-            .corner_radius(4.0)
-            .inner_margin(egui::Margin::symmetric(8, 5))
-            .show(ui, |ui| {
-                ScrollArea::vertical()
-                    .id_salt("serial_log_scroll")
-                    .min_scrolled_height(log_h)
-                    .max_height(log_h)
-                    .auto_shrink([false, false])
-                    .stick_to_bottom(self.serial_autoscroll)
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        if entries.is_empty() {
-                            ui.label(
-                                RichText::new(lang.tr(
-                                    "Нажмите ▶ для подключения к COM-порту...",
-                                    "Click ▶ to connect to COM port...",
-                                ))
-                                .small()
-                                .weak(),
-                            );
-                        }
-                        for entry in &entries {
-                            let (prefix, color) = match entry.direction {
-                                SerialDirection::Rx => ("< ", palette.text_primary),
-                                SerialDirection::Tx => ("> ", Color32::from_rgb(115, 220, 145)),
-                                SerialDirection::System => ("* ", palette.text_muted),
-                                SerialDirection::Error => ("! ", Color32::from_rgb(245, 115, 115)),
-                            };
-                            let line = if self.serial_timestamps {
-                                format!("[{}] {}{}", entry.timestamp, prefix, entry.text)
-                            } else {
-                                format!("{}{}", prefix, entry.text)
-                            };
-                            ui.label(RichText::new(line).font(FontId::monospace(12.5)).color(color));
-                        }
-                    });
-            });
-
-        ui.add_space(4.0);
-        let serial_input_w = (ui.available_width() - 156.0).max(120.0);
-        ui.horizontal(|ui| {
-            let resp = ui.add(
-                TextEdit::singleline(&mut self.serial_input)
-                    .desired_width(serial_input_w)
-                    .hint_text(lang.tr("Отправить в Serial...", "Send to Serial...")),
-            );
-            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            egui::ComboBox::from_id_salt("line_ending_combo")
-                .width(96.0)
-                .selected_text(self.serial_ending.label())
-                .show_ui(ui, |ui| {
-                    for &ending in LineEnding::all() {
-                        ui.selectable_value(&mut self.serial_ending, ending, ending.label());
-                    }
-                });
-            let clicked = icon_button_sized(
-                ui,
-                Icon::Send,
-                26.0,
-                &palette,
-                false,
-                true,
-                Some(palette.accent),
-                lang.tr("Отправить (Enter)", "Send (Enter)"),
-            )
-            .clicked();
-            if (clicked || enter) && !self.serial_input.is_empty() {
-                let msg = std::mem::take(&mut self.serial_input);
-                if let Err(e) = self.serial.send_text(&msg, self.serial_ending) {
+        } else if icon_button_sized(
+            &mut top_ui,
+            Icon::Play,
+            26.0,
+            &palette,
+            false,
+            true,
+            Some(Color32::from_rgb(100, 225, 140)),
+            lang.tr("Подключить Serial", "Connect Serial"),
+        )
+        .clicked()
+        {
+            let p = self.serial_port_override.trim().to_string();
+            if !p.is_empty() {
+                if let Err(e) = self.serial.connect(&p, self.serial_baud) {
                     self.status_message = e.to_string();
                 }
-                resp.request_focus();
             }
-        });
+        }
+
+        if icon_button_sized(
+            &mut top_ui,
+            Icon::Trash,
+            26.0,
+            &palette,
+            false,
+            true,
+            None,
+            lang.tr("Очистить Serial", "Clear Serial"),
+        )
+        .clicked()
+        {
+            self.serial.clear();
+            self.serial_ingested_count = 0;
+        }
+
+        top_ui.checkbox(&mut self.serial_autoscroll, lang.tr("Автоскролл", "Auto"));
+        top_ui.checkbox(&mut self.serial_timestamps, lang.tr("Время", "Time"));
+        top_ui.label(
+            RichText::new(format!(
+                "RX {}B · TX {}B",
+                self.serial.rx_bytes(),
+                self.serial.tx_bytes()
+            ))
+            .small()
+            .weak(),
+        );
+
+        ui.painter().rect_filled(log_rect, CornerRadius::same(4), palette.bg_editor);
+        ui.painter().rect_stroke(
+            log_rect,
+            CornerRadius::same(4),
+            Stroke::new(1.0_f32, palette.border),
+            egui::StrokeKind::Inside,
+        );
+        let entries = self.serial.snapshot_logs();
+        let mut log_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(log_rect.shrink2(Vec2::new(8.0, 4.0)))
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        ScrollArea::vertical()
+            .id_salt("serial_log_scroll")
+            .auto_shrink([false, false])
+            .stick_to_bottom(self.serial_autoscroll)
+            .show(&mut log_ui, |ui| {
+                if entries.is_empty() {
+                    ui.label(
+                        RichText::new(lang.tr(
+                            "Нажмите ▶ для подключения к COM-порту...",
+                            "Click ▶ to connect to COM port...",
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                }
+                for entry in &entries {
+                    let (prefix, color) = match entry.direction {
+                        SerialDirection::Rx => ("< ", palette.text_primary),
+                        SerialDirection::Tx => ("> ", Color32::from_rgb(115, 220, 145)),
+                        SerialDirection::System => ("* ", palette.text_muted),
+                        SerialDirection::Error => ("! ", Color32::from_rgb(245, 115, 115)),
+                    };
+                    let line = if self.serial_timestamps {
+                        format!("[{}] {}{}", entry.timestamp, prefix, entry.text)
+                    } else {
+                        format!("{}{}", prefix, entry.text)
+                    };
+                    ui.label(RichText::new(line).font(FontId::monospace(12.5)).color(color));
+                }
+            });
+
+        let mut bot_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(bot_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        let serial_input_w = (bot_rect.width() - 156.0).max(100.0);
+        let resp = bot_ui.add(
+            TextEdit::singleline(&mut self.serial_input)
+                .desired_width(serial_input_w)
+                .hint_text(lang.tr("Отправить в Serial...", "Send to Serial...")),
+        );
+        let enter = resp.lost_focus() && bot_ui.input(|i| i.key_pressed(egui::Key::Enter));
+        egui::ComboBox::from_id_salt("line_ending_combo")
+            .width(96.0)
+            .selected_text(self.serial_ending.label())
+            .show_ui(&mut bot_ui, |ui| {
+                for &ending in LineEnding::all() {
+                    ui.selectable_value(&mut self.serial_ending, ending, ending.label());
+                }
+            });
+        let clicked = icon_button_sized(
+            &mut bot_ui,
+            Icon::Send,
+            26.0,
+            &palette,
+            false,
+            true,
+            Some(palette.accent),
+            lang.tr("Отправить (Enter)", "Send (Enter)"),
+        )
+        .clicked();
+        if (clicked || enter) && !self.serial_input.is_empty() {
+            let msg = std::mem::take(&mut self.serial_input);
+            if let Err(e) = self.serial.send_text(&msg, self.serial_ending) {
+                self.status_message = e.to_string();
+            }
+            resp.request_focus();
+        }
     }
 
-    fn ui_problems_panel(&mut self, ui: &mut Ui) {
+    fn ui_problems_panel(&mut self, ui: &mut Ui, rect: egui::Rect) {
         let diags = self.diagnostics.clone();
-        let h = (ui.available_height() - 6.0).max(60.0);
-        egui::Frame::NONE
-            .fill(self.palette.bg_editor)
-            .stroke(Stroke::new(1.0_f32, self.palette.border))
-            .corner_radius(4.0)
-            .inner_margin(egui::Margin::symmetric(8, 5))
-            .show(ui, |ui| {
-                ScrollArea::vertical()
-                    .id_salt("problems_scroll")
-                    .min_scrolled_height(h)
-                    .max_height(h)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        if diags.is_empty() {
-                            ui.label(
-                                RichText::new(self.lang.tr("Ошибок нет.", "No problems detected."))
-                                    .weak(),
-                            );
-                            return;
-                        }
-                        for diag in &diags {
-                            let color = match diag.severity {
-                                DiagnosticSeverity::Error => Color32::from_rgb(245, 110, 110),
-                                DiagnosticSeverity::Warning => Color32::from_rgb(240, 195, 95),
-                                DiagnosticSeverity::Info => Color32::from_rgb(110, 185, 245),
-                            };
-                            if ui
-                                .selectable_label(
-                                    false,
-                                    RichText::new(format!(
-                                        "{}:{} — {}",
-                                        diag.file, diag.line, diag.message
-                                    ))
-                                    .color(color),
-                                )
-                                .clicked()
-                            {
-                                self.jump_to_diagnostic(diag);
-                            }
-                        }
-                    });
+        ui.painter().rect_filled(rect, CornerRadius::same(4), self.palette.bg_editor);
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(4),
+            Stroke::new(1.0_f32, self.palette.border),
+            egui::StrokeKind::Inside,
+        );
+        let mut inner = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect.shrink2(Vec2::new(8.0, 4.0)))
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        ScrollArea::vertical()
+            .id_salt("problems_scroll")
+            .auto_shrink([false, false])
+            .show(&mut inner, |ui| {
+                if diags.is_empty() {
+                    ui.label(
+                        RichText::new(self.lang.tr("Ошибок нет.", "No problems detected.")).weak(),
+                    );
+                    return;
+                }
+                for diag in &diags {
+                    let color = match diag.severity {
+                        DiagnosticSeverity::Error => Color32::from_rgb(245, 110, 110),
+                        DiagnosticSeverity::Warning => Color32::from_rgb(240, 195, 95),
+                        DiagnosticSeverity::Info => Color32::from_rgb(110, 185, 245),
+                    };
+                    if ui
+                        .selectable_label(
+                            false,
+                            RichText::new(format!("{}:{} — {}", diag.file, diag.line, diag.message))
+                                .color(color),
+                        )
+                        .clicked()
+                    {
+                        self.jump_to_diagnostic(diag);
+                    }
+                }
             });
     }
 
-    fn ui_build_log(&mut self, ui: &mut Ui) {
+    fn ui_build_log(&mut self, ui: &mut Ui, rect: egui::Rect) {
+        let top_h = 28.0_f32;
+        let top_rect = egui::Rect::from_min_size(rect.min, Vec2::new(rect.width(), top_h));
+        let log_rect = egui::Rect::from_min_max(
+            egui::Pos2::new(rect.left(), top_rect.bottom() + 4.0),
+            rect.max,
+        );
+
+        let mut top_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(top_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
         if icon_button_sized(
-            ui,
+            &mut top_ui,
             Icon::Trash,
             24.0,
             &self.palette,
@@ -2802,37 +2855,38 @@ impl FerroApp {
         {
             self.build_logs.clear();
         }
-        ui.add_space(4.0);
-        let h = (ui.available_height() - 10.0).max(52.0);
-        egui::Frame::NONE
-            .fill(self.palette.bg_editor)
-            .stroke(Stroke::new(1.0_f32, self.palette.border))
-            .corner_radius(4.0)
-            .inner_margin(egui::Margin::symmetric(8, 5))
-            .show(ui, |ui| {
-                ScrollArea::vertical()
-                    .id_salt("build_log_scroll")
-                    .min_scrolled_height(h)
-                    .max_height(h)
-                    .auto_shrink([false, false])
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        for line in &self.build_logs {
-                            let color = if line.is_error {
-                                Color32::from_rgb(245, 120, 115)
-                            } else if line.is_system {
-                                self.palette.accent
-                            } else {
-                                self.palette.text_primary
-                            };
-                            ui.label(
-                                RichText::new(format!("[{}] {}", line.timestamp, line.text))
-                                    .font(FontId::monospace(12.5))
-                                    .color(color),
-                            );
-                        }
-                    });
+
+        ui.painter().rect_filled(log_rect, CornerRadius::same(4), self.palette.bg_editor);
+        ui.painter().rect_stroke(
+            log_rect,
+            CornerRadius::same(4),
+            Stroke::new(1.0_f32, self.palette.border),
+            egui::StrokeKind::Inside,
+        );
+        let mut log_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(log_rect.shrink2(Vec2::new(8.0, 4.0)))
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        ScrollArea::vertical()
+            .id_salt("build_log_scroll")
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show(&mut log_ui, |ui| {
+                for line in &self.build_logs {
+                    let color = if line.is_error {
+                        Color32::from_rgb(245, 120, 115)
+                    } else if line.is_system {
+                        self.palette.accent
+                    } else {
+                        self.palette.text_primary
+                    };
+                    ui.label(
+                        RichText::new(format!("[{}] {}", line.timestamp, line.text))
+                            .font(FontId::monospace(12.5))
+                            .color(color),
+                    );
+                }
             });
     }
 
