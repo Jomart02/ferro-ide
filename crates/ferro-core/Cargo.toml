@@ -14,3 +14,4 @@ chrono.workspace = true
 sys-locale.workspace = true
 dirs.workspace = true
 ureq.workspace = true
+zip.workspace = true

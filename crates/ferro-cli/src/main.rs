@@ -1,8 +1,9 @@
 use clap::{Parser, Subcommand};
 use ferro_core::{
-    board::board_catalog, detect_system_language, generate_mcp_client_config,
-    run_stdio_mcp_server, uf2, AppSettings, DeviceConfidence, DeviceScanner, ExtensionRegistry,
-    LineEnding, SerialMonitor, ToolchainScanner, DEFAULT_MCP_PORT,
+    board::board_catalog, bridge_cpp_dir_to_rust, bridge_cpp_zip_to_rust, detect_system_language,
+    generate_mcp_client_config, run_stdio_mcp_server, uf2, AppSettings, DeviceConfidence,
+    DeviceScanner, ExtensionRegistry, LineEnding, SerialMonitor, ToolchainScanner,
+    DEFAULT_MCP_PORT,
 };
 use std::io::{self, BufRead};
 use std::path::PathBuf;
@@ -60,6 +61,16 @@ enum Commands {
         #[arg(long, default_value_t = DEFAULT_MCP_PORT)]
         bridge_port: u16,
     },
+    /// Bridge a C/C++ (or Arduino) library directory or .zip archive into a Rust project via cc + build.rs + FFI
+    Bridge {
+        /// Path to C/C++ library folder or .zip archive
+        source: PathBuf,
+        /// Target Rust project directory containing Cargo.toml
+        rust_project: PathBuf,
+        /// Optional library name override
+        #[arg(short, long)]
+        name: Option<String>,
+    },
 }
 
 fn main() {
@@ -77,6 +88,32 @@ fn main() {
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|_| "ferro".into());
             println!("{}", generate_mcp_client_config(&exe, bridge_port));
+        }
+        Commands::Bridge {
+            source,
+            rust_project,
+            name,
+        } => {
+            let res = if source.extension().and_then(|e| e.to_str()).map(|s| s.eq_ignore_ascii_case("zip")).unwrap_or(false) {
+                bridge_cpp_zip_to_rust(&source, &rust_project)
+            } else {
+                let lib_name = name.unwrap_or_else(|| {
+                    source
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "c_lib".into())
+                });
+                bridge_cpp_dir_to_rust(&source, &lib_name, &rust_project)
+            };
+            match res {
+                Ok(report) => {
+                    println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+                }
+                Err(e) => {
+                    eprintln!("Bridge error: {}", e);
+                    std::process::exit(1);
+                }
+            }
         }
     }
 }

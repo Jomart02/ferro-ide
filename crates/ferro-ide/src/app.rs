@@ -10,15 +10,18 @@ use ferro_core::board::{board_catalog, find_board_by_id};
 use ferro_core::project::{builtin_templates, create_project_from_template};
 use ferro_core::serial::STANDARD_BAUD_RATES;
 use ferro_core::{
-    generate_mcp_client_config, list_installed_arduino_libs, list_project_rust_deps,
-    search_arduino_libs, search_rust_crates, spawn_add_or_remove_rust_crate, spawn_build_or_flash,
-    spawn_install_arduino_lib, spawn_probe_rs_rtt, spawn_rpi_ssh_deploy, spawn_toolchain_install,
-    AppSettings, BoardFamily, BuildRequest, CompilerDiagnostic, DetectedDevice, DeviceConfidence,
-    DeviceConnection, DeviceScanner, DiagnosticParser, DiagnosticSeverity, EmbeddedTerminal,
-    ExtensionRegistry, IdeCommand, IdeLiveState, LanguagePreference, LineEnding, LspClient,
-    LspCompletionItem, LspEvent, McpBridgeServer, OpenTabSummary, PackageItem, PlotterBuffer,
-    ProjectLanguage, RunnerEvent, SerialDirection, SerialMonitor, SerialSnapshotLine, TaskRunner,
-    ToolKind, ToolchainInstallAction, ToolchainReport, ToolchainScanner, UiLanguage,
+    bridge_cpp_dir_to_rust, generate_mcp_client_config, import_zip_into_rust_project,
+    list_installed_arduino_libs, list_project_rust_deps, search_arduino_libs, search_rust_crates,
+    spawn_add_or_remove_rust_crate, spawn_build_or_flash, spawn_install_arduino_git,
+    spawn_install_arduino_lib, spawn_install_arduino_zip, spawn_install_rust_git,
+    spawn_probe_rs_rtt, spawn_rpi_ssh_deploy, spawn_toolchain_install,
+    spawn_update_arduino_lib_index, AppSettings, BoardFamily, BuildRequest, CompilerDiagnostic,
+    DetectedDevice, DeviceConfidence, DeviceConnection, DeviceScanner, DiagnosticParser,
+    DiagnosticSeverity, EmbeddedTerminal, ExtensionRegistry, IdeCommand, IdeLiveState,
+    LanguagePreference, LineEnding, LspClient, LspCompletionItem, LspEvent, McpBridgeServer,
+    OpenTabSummary, PackageItem, PlotterBuffer, ProjectLanguage, RunnerEvent,
+    RustZipImportOutcome, SerialDirection, SerialMonitor, SerialSnapshotLine, TaskRunner, ToolKind,
+    ToolchainInstallAction, ToolchainReport, ToolchainScanner, UiLanguage,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -134,6 +137,8 @@ pub struct FerroApp {
     // Library Manager
     lib_tab: LibManagerTab,
     lib_query: String,
+    lib_git_url: String,
+    lib_show_git: bool,
     lib_results: Vec<PackageItem>,
     lib_search_rx: Option<mpsc::Receiver<PackageSearchResult>>,
     lib_loading: bool,
@@ -267,6 +272,8 @@ impl FerroApp {
             diagnostics: Vec::new(),
             lib_tab: LibManagerTab::CppArduino,
             lib_query: String::new(),
+            lib_git_url: String::new(),
+            lib_show_git: false,
             lib_results: Vec::new(),
             lib_search_rx: None,
             lib_loading: false,
@@ -1873,6 +1880,8 @@ impl FerroApp {
     fn ui_libraries_panel(&mut self, ui: &mut Ui) {
         let lang = self.lang;
         let palette = self.palette;
+        let busy = self.build_rx.is_some();
+
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.lib_tab, LibManagerTab::CppArduino, "C++");
             ui.selectable_value(&mut self.lib_tab, LibManagerTab::RustCrates, "Rust");
@@ -1885,14 +1894,106 @@ impl FerroApp {
                     false,
                     !self.lib_loading,
                     None,
-                    lang.tr("Показать установленные", "List installed"),
+                    lang.tr("Показать установленные библиотеки", "List installed libraries"),
                 )
                 .clicked()
                 {
                     self.start_library_search(true);
                 }
+                if icon_button_sized(
+                    ui,
+                    Icon::FilePlus,
+                    24.0,
+                    &palette,
+                    false,
+                    !busy,
+                    Some(palette.accent),
+                    match self.lib_tab {
+                        LibManagerTab::CppArduino => lang.tr(
+                            "Установить C++ библиотеку из .ZIP архива (как в Arduino IDE)",
+                            "Install C++ Arduino library from .ZIP archive",
+                        ),
+                        LibManagerTab::RustCrates => lang.tr(
+                            "Импорт .ZIP в Rust (Rust-крейт в vendor/ ИЛИ авто-мост C/C++ -> Rust FFI)",
+                            "Import .ZIP into Rust (Rust crate to vendor/ OR auto C/C++ -> Rust FFI bridge)",
+                        ),
+                    },
+                )
+                .clicked()
+                {
+                    self.install_library_from_zip_dialog();
+                }
+                if icon_button_sized(
+                    ui,
+                    Icon::Plus,
+                    24.0,
+                    &palette,
+                    self.lib_show_git,
+                    !busy,
+                    None,
+                    lang.tr("Установить библиотеку по Git URL", "Install library from Git URL"),
+                )
+                .clicked()
+                {
+                    self.lib_show_git = !self.lib_show_git;
+                }
+                if self.lib_tab == LibManagerTab::CppArduino
+                    && icon_button_sized(
+                        ui,
+                        Icon::Refresh,
+                        24.0,
+                        &palette,
+                        false,
+                        !busy,
+                        None,
+                        lang.tr(
+                            "Обновить индекс библиотек Arduino (update-index)",
+                            "Update Arduino library index (update-index)",
+                        ),
+                    )
+                    .clicked()
+                {
+                    if let Some(cli) = self
+                        .toolchains
+                        .path_of(ToolKind::ArduinoCli)
+                        .map(Path::to_path_buf)
+                    {
+                        self.activate_bottom_tab(BottomTab::BuildLog);
+                        self.build_rx = Some(spawn_update_arduino_lib_index(cli));
+                    }
+                }
             });
         });
+
+        // Optional Git URL install bar
+        if self.lib_show_git {
+            let git_w = (ui.available_width() - 54.0).clamp(80.0, 410.0);
+            ui.horizontal(|ui| {
+                let resp = ui.add(
+                    TextEdit::singleline(&mut self.lib_git_url)
+                        .desired_width(git_w)
+                        .hint_text("https://github.com/user/repo.git"),
+                );
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (icon_button_sized(
+                    ui,
+                    Icon::Download,
+                    26.0,
+                    &palette,
+                    false,
+                    !busy,
+                    Some(palette.accent),
+                    lang.tr("Установить из Git", "Install from Git URL"),
+                )
+                .clicked()
+                    || enter)
+                    && !self.lib_git_url.trim().is_empty()
+                {
+                    let url = self.lib_git_url.trim().to_string();
+                    self.install_library_from_git(url);
+                }
+            });
+        }
 
         let search_w = (ui.available_width() - 54.0).clamp(80.0, 410.0);
         ui.horizontal(|ui| {
@@ -1900,8 +2001,8 @@ impl FerroApp {
                 TextEdit::singleline(&mut self.lib_query)
                     .desired_width(search_w)
                     .hint_text(match self.lib_tab {
-                        LibManagerTab::CppArduino => "Servo, Wire, NeoPixel...",
-                        LibManagerTab::RustCrates => "embedded-hal, embassy-rp...",
+                        LibManagerTab::CppArduino => "Servo, MFRC522, LiquidCrystal...",
+                        LibManagerTab::RustCrates => "embedded-hal, embassy-rp, mfrc522...",
                     }),
             );
             let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -1928,6 +2029,10 @@ impl FerroApp {
         ui.separator();
 
         let results = self.lib_results.clone();
+        let mut include_line: Option<String> = None;
+        let mut bridge_target: Option<(PathBuf, String)> = None;
+        let mut install_rust_alt: Option<String> = None;
+
         ScrollArea::vertical().show(ui, |ui| {
             for item in &results {
                 egui::Frame::NONE
@@ -1940,7 +2045,6 @@ impl FerroApp {
                             ui.label(RichText::new(&item.name).strong());
                             ui.label(RichText::new(&item.version).small().weak());
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let busy = self.build_rx.is_some();
                                 if item.installed {
                                     if icon_button_sized(
                                         ui,
@@ -1970,15 +2074,271 @@ impl FerroApp {
                                 {
                                     self.install_or_remove_package(item, false);
                                 }
+
+                                // 1-click Include in active code (`#include <...>` or `use ...;`)
+                                if let Some(inc) = item.includes.first() {
+                                    let stmt = match item.source {
+                                        ferro_core::PackageSource::RustCrate => {
+                                            format!("use {}::*;\n", inc)
+                                        }
+                                        _ => format!("#include <{}>\n", inc),
+                                    };
+                                    if icon_button_sized(
+                                        ui,
+                                        Icon::Snippets,
+                                        24.0,
+                                        &palette,
+                                        false,
+                                        true,
+                                        None,
+                                        &format!(
+                                            "{}: {}",
+                                            lang.tr("Подключить в код", "Include in editor"),
+                                            stmt.trim()
+                                        ),
+                                    )
+                                    .clicked()
+                                    {
+                                        include_line = Some(stmt);
+                                    }
+                                }
+
+                                // Bridge installed C++ Arduino library into Rust project via FFI (`cc` + `build.rs` + `src/ffi/`)
+                                if let Some(dir) = &item.install_dir {
+                                    if icon_button_sized(
+                                        ui,
+                                        Icon::Bolt,
+                                        24.0,
+                                        &palette,
+                                        false,
+                                        true,
+                                        Some(Color32::from_rgb(245, 165, 70)),
+                                        lang.tr(
+                                            "Пришить эту C/C++ библиотеку к Rust-проекту (генерация build.rs + cc + FFI-обёртки)",
+                                            "Bridge this C/C++ library into open Rust project (build.rs + cc + FFI wrapper)",
+                                        ),
+                                    )
+                                    .clicked()
+                                    {
+                                        bridge_target = Some((dir.clone(), item.name.clone()));
+                                    }
+                                }
                             });
                         });
                         if !item.description.is_empty() {
                             ui.label(RichText::new(&item.description).small().weak());
                         }
+                        if let Some(eq) = &item.rust_equivalent {
+                            if ui
+                                .small_button(
+                                    RichText::new(format!("Rust crate: {}", eq))
+                                        .color(palette.accent),
+                                )
+                                .on_hover_text(lang.tr(
+                                    "Нативный Rust-аналог (embedded-hal) — нажми чтобы добавить в Cargo.toml",
+                                    "Native Rust embedded-hal equivalent — click to add to Cargo.toml",
+                                ))
+                                .clicked()
+                            {
+                                install_rust_alt = Some(eq.clone());
+                            }
+                        }
                     });
                 ui.add_space(4.0);
             }
         });
+
+        if let Some(stmt) = include_line {
+            self.prepend_include_to_active_tab(&stmt);
+        }
+        if let Some((dir, name)) = bridge_target {
+            self.bridge_cpp_into_open_rust_project(&dir, &name);
+        }
+        if let Some(crate_name) = install_rust_alt {
+            if let (Some(cargo), Some(root)) = (
+                self.toolchains.path_of(ToolKind::Cargo).map(Path::to_path_buf),
+                self.project_root.clone(),
+            ) {
+                self.activate_bottom_tab(BottomTab::BuildLog);
+                self.build_rx = Some(spawn_add_or_remove_rust_crate(
+                    cargo, root, crate_name, None, false,
+                ));
+            } else {
+                self.status_message = lang
+                    .tr(
+                        "Откройте папку Rust-проекта с Cargo.toml для добавления крейта.",
+                        "Open a Rust project folder with Cargo.toml first.",
+                    )
+                    .to_string();
+            }
+        }
+    }
+
+    fn prepend_include_to_active_tab(&mut self, stmt: &str) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            if !tab.content.contains(stmt.trim()) {
+                tab.content = format!("{}{}", stmt, tab.content);
+                tab.dirty = true;
+            }
+            self.status_message = format!(
+                "{}: {}",
+                self.lang.tr("Добавлено", "Inserted"),
+                stmt.trim()
+            );
+        }
+    }
+
+    fn install_library_from_zip_dialog(&mut self) {
+        let Some(zip_path) = rfd::FileDialog::new()
+            .add_filter("Library Archive (.zip)", &["zip"])
+            .pick_file()
+        else {
+            return;
+        };
+
+        self.activate_bottom_tab(BottomTab::BuildLog);
+        match self.lib_tab {
+            LibManagerTab::CppArduino => {
+                if let Some(cli) = self
+                    .toolchains
+                    .path_of(ToolKind::ArduinoCli)
+                    .map(Path::to_path_buf)
+                {
+                    self.build_rx = Some(spawn_install_arduino_zip(cli, zip_path));
+                } else {
+                    self.push_build_log(true, true, "arduino-cli not found.".into());
+                }
+            }
+            LibManagerTab::RustCrates => {
+                let Some(root) = self.project_root.clone() else {
+                    self.push_build_log(
+                        true,
+                        true,
+                        self.lang
+                            .tr(
+                                "Откройте папку Rust-проекта с Cargo.toml перед импортом .ZIP.",
+                                "Open a Rust project folder with Cargo.toml before importing .ZIP.",
+                            )
+                            .to_string(),
+                    );
+                    return;
+                };
+                match import_zip_into_rust_project(&zip_path, &root) {
+                    Ok(RustZipImportOutcome::NativeRustCrate {
+                        crate_name,
+                        vendor_path,
+                    }) => {
+                        self.reload_project_files();
+                        self.push_build_log(
+                            true,
+                            false,
+                            format!(
+                                "Импортирован Rust-крейт `{}` из ZIP в {} и добавлен в Cargo.toml!",
+                                crate_name,
+                                vendor_path.display()
+                            ),
+                        );
+                        self.status_message = format!("ZIP Rust crate `{}` added!", crate_name);
+                    }
+                    Ok(RustZipImportOutcome::BridgedCppLibrary(report)) => {
+                        self.finish_bridge_report(report);
+                    }
+                    Err(e) => {
+                        self.push_build_log(true, true, e.clone());
+                        self.status_message = e;
+                    }
+                }
+            }
+        }
+    }
+
+    fn install_library_from_git(&mut self, url: String) {
+        self.activate_bottom_tab(BottomTab::BuildLog);
+        match self.lib_tab {
+            LibManagerTab::CppArduino => {
+                if let Some(cli) = self
+                    .toolchains
+                    .path_of(ToolKind::ArduinoCli)
+                    .map(Path::to_path_buf)
+                {
+                    self.build_rx = Some(spawn_install_arduino_git(cli, url));
+                }
+            }
+            LibManagerTab::RustCrates => {
+                if let (Some(cargo), Some(root)) = (
+                    self.toolchains.path_of(ToolKind::Cargo).map(Path::to_path_buf),
+                    self.project_root.clone(),
+                ) {
+                    self.build_rx = Some(spawn_install_rust_git(cargo, root, url));
+                } else {
+                    self.push_build_log(true, true, "Open a Rust project with Cargo.toml first.".into());
+                }
+            }
+        }
+    }
+
+    fn bridge_cpp_into_open_rust_project(&mut self, lib_dir: &Path, lib_name: &str) {
+        self.activate_bottom_tab(BottomTab::BuildLog);
+        let Some(root) = self.project_root.clone() else {
+            self.push_build_log(
+                true,
+                true,
+                self.lang
+                    .tr(
+                        "Откройте папку Rust-проекта с Cargo.toml, чтобы пришить к нему C/C++ библиотеку.",
+                        "Open a Rust project folder with Cargo.toml to bridge a C/C++ library into it.",
+                    )
+                    .to_string(),
+            );
+            return;
+        };
+
+        match bridge_cpp_dir_to_rust(lib_dir, lib_name, &root) {
+            Ok(report) => self.finish_bridge_report(report),
+            Err(e) => {
+                self.push_build_log(true, true, e.clone());
+                self.status_message = e;
+            }
+        }
+    }
+
+    fn finish_bridge_report(&mut self, report: ferro_core::BridgeReport) {
+        self.reload_project_files();
+        self.push_build_log(
+            true,
+            false,
+            format!(
+                "FFI-мост создан для `{}` -> c_libs/{}/ (C: {}, C++: {}, H: {})",
+                report.lib_name,
+                report.lib_ident,
+                report.c_sources.len(),
+                report.cpp_sources.len(),
+                report.headers.len()
+            ),
+        );
+        if report.uses_arduino_h {
+            self.push_build_log(
+                true,
+                false,
+                "Обнаружен <Arduino.h> — создан минимальный Arduino.h shim (реализуйте ferro_delay_ms/ferro_digital_write в Rust или используйте нативный embedded-hal крейт)."
+                    .into(),
+            );
+        }
+        if let Some(eq) = &report.rust_equivalent {
+            self.push_build_log(
+                true,
+                false,
+                format!("Совет: для `{}` есть чистый Rust-крейт `{}` на crates.io!", report.lib_name, eq),
+            );
+        }
+        if let Some(rs_file) = report
+            .generated_files
+            .iter()
+            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("rs") && !p.ends_with("mod.rs") && !p.ends_with("build.rs"))
+        {
+            self.open_file_in_tab(rs_file);
+        }
+        self.status_message = format!("C/C++ -> Rust FFI bridge ready: src/ffi/{}.rs", report.lib_ident);
     }
 
     fn ui_toolchains_panel(&mut self, ui: &mut Ui) {

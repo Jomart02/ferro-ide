@@ -511,6 +511,19 @@ pub fn mcp_tool_definitions() -> Value {
             "name": "get_diagnostics",
             "description": "Get all current compiler and LSP errors/warnings with file paths and line numbers.",
             "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "bridge_cpp_to_rust",
+            "description": "Bridge a C/C++ or Arduino library (directory or .zip archive) into a Rust project by generating c_libs/, build.rs (cc), Cargo.toml [build-dependencies], Arduino.h shim (if needed), and src/ffi/<lib>.rs bindings.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source_path": { "type": "string", "description": "Path to C/C++ library folder or .zip archive" },
+                    "rust_project_dir": { "type": "string", "description": "Path to Rust project directory containing Cargo.toml" },
+                    "lib_name": { "type": "string", "description": "Optional library name" }
+                },
+                "required": ["source_path", "rust_project_dir"]
+            }
         }
     ])
 }
@@ -871,6 +884,39 @@ fn execute_mcp_tool(
                 (serde_json::to_string_pretty(&st.diagnostics).unwrap_or_default(), false)
             } else {
                 ("[]".into(), false)
+            }
+        }
+        "bridge_cpp_to_rust" => {
+            let Some(src) = args.get("source_path").and_then(|v| v.as_str()) else {
+                return ("Missing `source_path`.".into(), true);
+            };
+            let Some(proj) = args.get("rust_project_dir").and_then(|v| v.as_str()) else {
+                return ("Missing `rust_project_dir`.".into(), true);
+            };
+            let src_path = PathBuf::from(src);
+            let proj_path = PathBuf::from(proj);
+            let res = if src_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+            {
+                crate::ffi_bridge::bridge_cpp_zip_to_rust(&src_path, &proj_path)
+            } else {
+                let name = args
+                    .get("lib_name")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| {
+                        src_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "c_lib".into())
+                    });
+                crate::ffi_bridge::bridge_cpp_dir_to_rust(&src_path, &name, &proj_path)
+            };
+            match res {
+                Ok(r) => (serde_json::to_string_pretty(&r).unwrap_or_default(), false),
+                Err(e) => (e, true),
             }
         }
         _ => (format!("Unknown tool: {}", name), true),
