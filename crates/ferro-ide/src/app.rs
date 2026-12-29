@@ -1,28 +1,31 @@
 use crate::highlight::highlight_code;
+use crate::icons::{icon_button, icon_button_sized, rail_button, Icon};
 use crate::pinout_ui::{show_pinout_viewer, PinoutBoard};
 use crate::plotter_ui::show_serial_plotter;
+use crate::settings_ui::{show_settings_view, SettingsDialogState, SettingsPage};
 use crate::theme_ui::UiPalette;
 use chrono::Local;
-use egui::{Color32, FontId, RichText, ScrollArea, TextEdit, Ui};
+use egui::{Color32, CornerRadius, FontId, RichText, ScrollArea, Stroke, TextEdit, Ui, Vec2};
 use ferro_core::board::{board_catalog, find_board_by_id};
 use ferro_core::project::{builtin_templates, create_project_from_template};
 use ferro_core::serial::STANDARD_BAUD_RATES;
 use ferro_core::{
-    list_installed_arduino_libs, list_project_rust_deps, search_arduino_libs, search_rust_crates,
-    spawn_add_or_remove_rust_crate, spawn_build_or_flash, spawn_install_arduino_lib,
-    spawn_probe_rs_rtt, spawn_rpi_ssh_deploy, spawn_toolchain_install, AppSettings, BoardFamily,
-    BuildRequest, CompilerDiagnostic, DetectedDevice, DeviceConfidence, DeviceConnection,
-    DeviceScanner, DiagnosticParser, DiagnosticSeverity, ExtensionRegistry, LanguagePreference,
-    LineEnding, LspClient, LspCompletionItem, LspEvent, PackageItem, PlotterBuffer,
-    ProjectLanguage, RunnerEvent, SerialDirection, SerialMonitor, TaskRunner,
-    ToolchainInstallAction, ToolKind, ToolchainReport, ToolchainScanner, UiLanguage,
+    generate_mcp_client_config, list_installed_arduino_libs, list_project_rust_deps,
+    search_arduino_libs, search_rust_crates, spawn_add_or_remove_rust_crate, spawn_build_or_flash,
+    spawn_install_arduino_lib, spawn_probe_rs_rtt, spawn_rpi_ssh_deploy, spawn_toolchain_install,
+    AppSettings, BoardFamily, BuildRequest, CompilerDiagnostic, DetectedDevice, DeviceConfidence,
+    DeviceConnection, DeviceScanner, DiagnosticParser, DiagnosticSeverity, EmbeddedTerminal,
+    ExtensionRegistry, IdeCommand, IdeLiveState, LanguagePreference, LineEnding, LspClient,
+    LspCompletionItem, LspEvent, McpBridgeServer, OpenTabSummary, PackageItem, PlotterBuffer,
+    ProjectLanguage, RunnerEvent, SerialDirection, SerialMonitor, SerialSnapshotLine, TaskRunner,
+    ToolKind, ToolchainInstallAction, ToolchainReport, ToolchainScanner, UiLanguage,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SidebarTab {
@@ -37,6 +40,7 @@ enum SidebarTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BottomTab {
     SerialMonitor,
+    Terminal,
     SerialPlotter,
     Problems,
     BuildLog,
@@ -82,14 +86,20 @@ enum PackageSearchResult {
 }
 
 pub struct FerroApp {
-    // Persistent settings, i18n, theme & extensions
+    // Settings, i18n, Theme & Extensions
     settings: AppSettings,
+    settings_dialog: SettingsDialogState,
     lang: UiLanguage,
     extensions: ExtensionRegistry,
     palette: UiPalette,
-    active_theme_is_light: bool,
 
-    // Hardware & toolchains
+    // MCP Live Bridge & Embedded Terminal
+    mcp_bridge: Option<McpBridgeServer>,
+    last_mcp_sync: Instant,
+    terminal: EmbeddedTerminal,
+    terminal_input: String,
+
+    // Hardware & Toolchains
     devices: Arc<Mutex<Vec<DetectedDevice>>>,
     selected_device_idx: Option<usize>,
     selected_board_id: String,
@@ -121,30 +131,29 @@ pub struct FerroApp {
     diag_parser: DiagnosticParser,
     diagnostics: Vec<CompilerDiagnostic>,
 
-    // Stage 4: Library Manager
+    // Library Manager
     lib_tab: LibManagerTab,
     lib_query: String,
     lib_results: Vec<PackageItem>,
     lib_search_rx: Option<mpsc::Receiver<PackageSearchResult>>,
     lib_loading: bool,
 
-    // Stage 5: LSP & Pinout
+    // LSP & Pinout
     lsp_client: Option<LspClient>,
     lsp_status: String,
     lsp_completions: Vec<LspCompletionItem>,
     show_completions: bool,
     pinout_board: PinoutBoard,
 
-    // Stage 6: Remote RPi & Probe-rs
+    // Remote / Debug
     probe_chip: String,
 
-    // VS Code-style Command Palette & Extensions
+    // Command Palette & UI Layout
     show_command_palette: bool,
     palette_query: String,
-    new_plugin_id: String,
-
-    // UI state
+    sidebar_open: bool,
     sidebar_tab: SidebarTab,
+    bottom_open: bool,
     bottom_tab: BottomTab,
     board_filter: String,
     status_message: String,
@@ -162,7 +171,6 @@ impl FerroApp {
         let initial_devices = DeviceScanner::scan_all();
         let devices = Arc::new(Mutex::new(initial_devices.clone()));
 
-        // Background hardware scanner thread (2s interval)
         let devices_bg = Arc::clone(&devices);
         let ctx_bg = cc.egui_ctx.clone();
         thread::spawn(move || loop {
@@ -202,20 +210,35 @@ impl FerroApp {
                 (None, "arduino-uno-r3".to_string(), String::new())
             };
 
+        let mcp_bridge = if settings.mcp_enabled {
+            McpBridgeServer::start(settings.mcp_port).ok()
+        } else {
+            None
+        };
+
+        let mut terminal = EmbeddedTerminal::new();
+        let _ = terminal.start(settings.last_project_dir.as_deref(), settings.mcp_port);
+
+        let settings_dialog = SettingsDialogState::new(settings.mcp_port);
         let default_baud = settings.default_baud;
+
         let status_message = lang
             .tr(
-                "FerroIDE готова. Ctrl+Shift+P — палитра команд, Ctrl+Space — автодополнение LSP.",
-                "FerroIDE ready. Ctrl+Shift+P for Command Palette, Ctrl+Space for LSP autocomplete.",
+                "FerroIDE готова. Ctrl+Shift+P — палитра команд, Ctrl+, — настройки.",
+                "FerroIDE ready. Ctrl+Shift+P for Command Palette, Ctrl+, for Settings.",
             )
             .to_string();
 
         let mut app = Self {
             settings,
+            settings_dialog,
             lang,
             extensions,
             palette,
-            active_theme_is_light: active_theme.is_light,
+            mcp_bridge,
+            last_mcp_sync: Instant::now(),
+            terminal,
+            terminal_input: String::new(),
             devices,
             selected_device_idx,
             selected_board_id,
@@ -246,65 +269,241 @@ impl FerroApp {
             lib_search_rx: None,
             lib_loading: false,
             lsp_client: None,
-            lsp_status: "LSP: off".to_string(),
+            lsp_status: "LSP".to_string(),
             lsp_completions: Vec::new(),
             show_completions: false,
             pinout_board: PinoutBoard::ArduinoUno,
             probe_chip: "RP2040".to_string(),
             show_command_palette: false,
             palette_query: String::new(),
-            new_plugin_id: "my-ferro-plugin".to_string(),
+            sidebar_open: true,
             sidebar_tab: SidebarTab::Devices,
+            bottom_open: true,
             bottom_tab: BottomTab::SerialMonitor,
             board_filter: String::new(),
             status_message,
         };
 
+        app.sync_mcp_live_state();
         app.push_build_log(
             true,
             false,
             format!(
-                "FerroIDE v0.3 | Lang: {} | Theme: {} | Plugins: {} | Toolchains: {}/{}",
+                "FerroIDE v1.0 | Lang: {} | MCP Bridge: {}",
                 app.lang.code().to_uppercase(),
-                active_theme.name,
-                app.extensions.plugins.iter().filter(|p| p.enabled).count(),
-                app.toolchains
-                    .tools
-                    .iter()
-                    .filter(|t| t.is_available())
-                    .count(),
-                app.toolchains.tools.len(),
+                app.mcp_bridge
+                    .as_ref()
+                    .map(McpBridgeServer::endpoint_url)
+                    .unwrap_or_else(|| "off".into())
             ),
         );
-
         app
+    }
+
+    fn restart_mcp_bridge(&mut self) {
+        self.mcp_bridge = None;
+        if self.settings.mcp_enabled {
+            match McpBridgeServer::start(self.settings.mcp_port) {
+                Ok(srv) => {
+                    let url = srv.endpoint_url();
+                    self.mcp_bridge = Some(srv);
+                    self.sync_mcp_live_state();
+                    self.status_message = format!("MCP Bridge online: {}", url);
+                }
+                Err(e) => {
+                    self.status_message = e;
+                }
+            }
+        } else {
+            self.status_message = self
+                .lang
+                .tr("MCP-мост остановлен", "MCP Bridge stopped")
+                .to_string();
+        }
+    }
+
+    fn sync_mcp_live_state(&mut self) {
+        let Some(bridge) = &self.mcp_bridge else {
+            return;
+        };
+        let active_tab = self.tabs.get(self.active_tab);
+        let open_tabs: Vec<OpenTabSummary> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| OpenTabSummary {
+                title: t.title.clone(),
+                path: t.path.as_ref().map(|p| p.display().to_string()),
+                language: t.language,
+                dirty: t.dirty,
+                line_count: t.content.lines().count(),
+                is_active: i == self.active_tab,
+            })
+            .collect();
+
+        let serial_all = self.serial.snapshot_logs();
+        let serial_start = serial_all.len().saturating_sub(100);
+        let serial_recent_lines: Vec<SerialSnapshotLine> = serial_all[serial_start..]
+            .iter()
+            .map(SerialSnapshotLine::from)
+            .collect();
+
+        let mut plotter_latest = HashMap::new();
+        for (name, series) in &self.plotter.channels {
+            let tail: Vec<f64> = series.iter().rev().take(20).rev().copied().collect();
+            plotter_latest.insert(name.clone(), tail);
+        }
+
+        let build_start = self.build_logs.len().saturating_sub(80);
+        let build_recent_logs: Vec<String> = self.build_logs[build_start..]
+            .iter()
+            .map(|l| format!("[{}] {}", l.timestamp, l.text))
+            .collect();
+
+        let snapshot = IdeLiveState {
+            project_dir: self.project_root.as_ref().map(|p| p.display().to_string()),
+            selected_board_id: self.selected_board_id.clone(),
+            selected_port: self.serial_port_override.clone(),
+            active_language: self.active_language().label().to_string(),
+            ui_language: self.lang.code().to_string(),
+            active_theme: self.settings.active_theme_id.clone(),
+            open_tabs,
+            active_file_title: active_tab.map(|t| t.title.clone()).unwrap_or_default(),
+            active_file_path: active_tab
+                .and_then(|t| t.path.as_ref())
+                .map(|p| p.display().to_string()),
+            active_code: active_tab.map(|t| t.content.clone()).unwrap_or_default(),
+            detected_devices: self.current_devices(),
+            serial_connected: self.serial.is_connected(),
+            serial_port: self.serial.active_connection().map(|(p, _)| p),
+            serial_baud: self.serial_baud,
+            serial_recent_lines,
+            plotter_latest,
+            diagnostics: self.diagnostics.clone(),
+            build_state: format!("{:?}", self.build_state),
+            build_recent_logs,
+        };
+        bridge.update_state(snapshot);
+    }
+
+    fn handle_mcp_commands(&mut self, ctx: &egui::Context) {
+        let cmds = self
+            .mcp_bridge
+            .as_ref()
+            .map(McpBridgeServer::poll_commands)
+            .unwrap_or_default();
+
+        for cmd in cmds {
+            match cmd {
+                IdeCommand::WriteCode { content, save } => {
+                    if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                        tab.content = content;
+                        tab.dirty = true;
+                    }
+                    if save {
+                        if let Some(tab) = self.tabs.get(self.active_tab) {
+                            if tab.path.is_some() {
+                                self.save_active_tab();
+                            }
+                        }
+                    }
+                    self.status_message = self
+                        .lang
+                        .tr(
+                            "AI (MCP) обновил код в редакторе",
+                            "AI (MCP) updated active code buffer",
+                        )
+                        .to_string();
+                }
+                IdeCommand::OpenFile { path } => {
+                    self.open_file_in_tab(Path::new(&path));
+                }
+                IdeCommand::SelectBoardAndPort { board_id, port } => {
+                    if let Some(b) = board_id {
+                        self.selected_board_id = b.clone();
+                        self.sync_pinout_to_board(&b);
+                    }
+                    if let Some(p) = port {
+                        self.serial_port_override = p;
+                    }
+                }
+                IdeCommand::Verify => self.trigger_verify_or_upload(false),
+                IdeCommand::Upload => self.trigger_verify_or_upload(true),
+                IdeCommand::SerialConnect { port, baud } => {
+                    self.serial_port_override = port.clone();
+                    self.serial_baud = baud;
+                    let _ = self.serial.connect(&port, baud);
+                }
+                IdeCommand::SerialDisconnect => self.serial.disconnect(),
+                IdeCommand::SerialSend { text, line_ending } => {
+                    let le = match line_ending.as_str() {
+                        "crlf" => LineEnding::CrLf,
+                        "cr" => LineEnding::Cr,
+                        "none" => LineEnding::None,
+                        _ => LineEnding::Lf,
+                    };
+                    let _ = self.serial.send_text(&text, le);
+                }
+                IdeCommand::InstallArduinoLib { name } => {
+                    if let Some(cli) = self
+                        .toolchains
+                        .path_of(ToolKind::ArduinoCli)
+                        .map(Path::to_path_buf)
+                    {
+                        self.bottom_open = true;
+                        self.bottom_tab = BottomTab::BuildLog;
+                        self.build_rx = Some(spawn_install_arduino_lib(cli, name, false));
+                    }
+                }
+                IdeCommand::AddRustCrate { name, version } => {
+                    if let (Some(cargo), Some(root)) = (
+                        self.toolchains.path_of(ToolKind::Cargo).map(Path::to_path_buf),
+                        self.project_root.clone(),
+                    ) {
+                        self.bottom_open = true;
+                        self.bottom_tab = BottomTab::BuildLog;
+                        self.build_rx = Some(spawn_add_or_remove_rust_crate(
+                            cargo, root, name, version, false,
+                        ));
+                    }
+                }
+                IdeCommand::SwitchTheme { theme_id } => {
+                    self.apply_theme(ctx, &theme_id);
+                }
+            }
+        }
+    }
+
+    fn copy_mcp_config_to_clipboard(&mut self, ctx: &egui::Context) {
+        let ferro_cli = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("ferro.exe")))
+            .filter(|p| p.is_file())
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "ferro".to_string());
+        let cfg = generate_mcp_client_config(&ferro_cli, self.settings.mcp_port);
+        ctx.copy_text(cfg);
+        self.status_message = self
+            .lang
+            .tr(
+                "MCP JSON-конфиг скопирован в буфер обмена!",
+                "MCP JSON config copied to clipboard!",
+            )
+            .to_string();
     }
 
     fn apply_theme(&mut self, ctx: &egui::Context, theme_id: &str) {
         self.settings.active_theme_id = theme_id.to_string();
         let theme = self.extensions.active_theme(theme_id);
         self.palette = UiPalette::from_theme(&theme);
-        self.active_theme_is_light = theme.is_light;
         self.palette.apply_to_ctx(ctx, theme.is_light);
         let _ = self.settings.save();
-        self.status_message = format!(
-            "{}: {}",
-            self.lang.tr("Применена тема", "Applied theme"),
-            theme.name
-        );
     }
 
     fn set_language_pref(&mut self, pref: LanguagePreference) {
         self.settings.language_pref = pref;
         self.lang = pref.resolve();
         let _ = self.settings.save();
-        self.status_message = self
-            .lang
-            .tr(
-                "Язык интерфейса: Русский",
-                "Interface language: English",
-            )
-            .to_string();
     }
 
     fn reload_extensions(&mut self, ctx: &egui::Context) {
@@ -312,11 +511,6 @@ impl FerroApp {
             ExtensionRegistry::load(&self.settings, self.project_root.as_deref());
         let tid = self.settings.active_theme_id.clone();
         self.apply_theme(ctx, &tid);
-        self.status_message = format!(
-            "{} ({})",
-            self.lang.tr("Плагины и темы перезагружены", "Plugins & themes reloaded"),
-            self.extensions.plugins.len()
-        );
     }
 
     fn current_devices(&self) -> Vec<DetectedDevice> {
@@ -348,11 +542,6 @@ impl FerroApp {
         if let Some(port) = dev.connection.com_port() {
             self.serial_port_override = port.to_string();
         }
-        self.status_message = format!(
-            "{}: {}",
-            self.lang.tr("Выбрано устройство", "Selected device"),
-            dev.short_label()
-        );
     }
 
     fn sync_pinout_to_board(&mut self, board_id: &str) {
@@ -391,8 +580,14 @@ impl FerroApp {
         }
     }
 
-    fn poll_background_tasks(&mut self) {
-        // 1. Feed new Serial Monitor lines to Serial Plotter
+    fn poll_background_tasks(&mut self, ctx: &egui::Context) {
+        self.handle_mcp_commands(ctx);
+        if self.last_mcp_sync.elapsed() >= Duration::from_millis(250) {
+            self.sync_mcp_live_state();
+            self.last_mcp_sync = Instant::now();
+        }
+
+        // Feed incoming Serial lines to Serial Plotter
         let logs = self.serial.snapshot_logs();
         if logs.len() < self.serial_ingested_count {
             self.serial_ingested_count = 0;
@@ -405,7 +600,7 @@ impl FerroApp {
             self.serial_ingested_count += 1;
         }
 
-        // 2. Poll build / flash / package installer task
+        // Poll build/flash/install runner
         let mut finished = false;
         let mut succeeded = false;
         let mut collected = Vec::new();
@@ -435,40 +630,21 @@ impl FerroApp {
                 RunnerEvent::Finished { success, exit_code } => {
                     finished = true;
                     succeeded = success;
-                    if success {
-                        self.build_state = BuildState::Succeeded;
-                        self.status_message = self
-                            .lang
-                            .tr("Операция успешно завершена!", "Task completed successfully!")
-                            .to_string();
-                        self.push_build_log(
-                            true,
-                            false,
-                            format!(
-                                "{} (exit {})",
-                                self.lang.tr("Успешно завершено", "Completed"),
-                                exit_code.unwrap_or(0)
-                            ),
-                        );
+                    self.build_state = if success {
+                        BuildState::Succeeded
                     } else {
-                        self.build_state = BuildState::Failed;
-                        self.status_message = self
-                            .lang
-                            .tr(
-                                "Завершено с ошибкой — см. Проблемы / Вывод сборки.",
-                                "Failed — see Problems / Build Log.",
-                            )
-                            .to_string();
-                        self.push_build_log(
-                            true,
-                            true,
-                            format!(
-                                "{} (exit {:?})",
-                                self.lang.tr("Ошибка", "Failed"),
-                                exit_code
-                            ),
-                        );
-                    }
+                        BuildState::Failed
+                    };
+                    self.status_message = if success {
+                        self.lang.tr("Успешно завершено!", "Completed successfully!").to_string()
+                    } else {
+                        self.lang.tr("Ошибка сборки / прошивки", "Build / flash failed").to_string()
+                    };
+                    self.push_build_log(
+                        true,
+                        !success,
+                        format!("Exit code: {:?}", exit_code),
+                    );
                 }
                 RunnerEvent::Error(err) => {
                     finished = true;
@@ -480,50 +656,26 @@ impl FerroApp {
         }
         if finished {
             self.build_rx = None;
-            // Auto-reconnect Serial Monitor after flashing!
             if let Some((port, baud)) = self.serial_reconnect_after_flash.take() {
                 if succeeded && self.settings.auto_reconnect_serial {
-                    if self.serial.connect(&port, baud).is_ok() {
-                        self.push_build_log(
-                            true,
-                            false,
-                            format!(
-                                "{}: {} @ {}",
-                                self.lang.tr(
-                                    "Serial Monitor автоматически переподключён",
-                                    "Serial Monitor auto-reconnected"
-                                ),
-                                port,
-                                baud
-                            ),
-                        );
-                    }
+                    let _ = self.serial.connect(&port, baud);
                 }
             }
         }
 
-        // 3. Poll Library Search results
+        // Poll library search
         if let Some(rx) = &self.lib_search_rx {
             if let Ok(res) = rx.try_recv() {
                 self.lib_loading = false;
                 self.lib_search_rx = None;
                 match res {
-                    PackageSearchResult::Ok(items) => {
-                        self.status_message = format!(
-                            "{}: {}",
-                            self.lang.tr("Найдено библиотек", "Found libraries"),
-                            items.len()
-                        );
-                        self.lib_results = items;
-                    }
-                    PackageSearchResult::Err(err) => {
-                        self.status_message = err;
-                    }
+                    PackageSearchResult::Ok(items) => self.lib_results = items,
+                    PackageSearchResult::Err(err) => self.status_message = err,
                 }
             }
         }
 
-        // 4. Poll LSP events
+        // Poll LSP
         let lsp_events = self
             .lsp_client
             .as_ref()
@@ -531,9 +683,7 @@ impl FerroApp {
             .unwrap_or_default();
         for ev in lsp_events {
             match ev {
-                LspEvent::Ready(name) => {
-                    self.lsp_status = format!("LSP: {} ✓", name);
-                }
+                LspEvent::Ready(name) => self.lsp_status = format!("LSP: {} ✓", name),
                 LspEvent::Diagnostics { file, items } => {
                     self.diagnostics.retain(|d| d.file != file);
                     self.diagnostics.extend(items);
@@ -542,9 +692,7 @@ impl FerroApp {
                     self.lsp_completions = items;
                     self.show_completions = !self.lsp_completions.is_empty();
                 }
-                LspEvent::Log(msg) => {
-                    self.push_build_log(true, false, format!("[LSP] {}", msg));
-                }
+                LspEvent::Log(msg) => self.push_build_log(true, false, format!("[LSP] {}", msg)),
             }
         }
     }
@@ -556,43 +704,29 @@ impl FerroApp {
         let Some(root) = self.project_root.clone() else {
             return;
         };
-        let lang = self.active_language();
-        let (wanted_name, tool_kind) = match lang {
+        let (wanted, kind) = match self.active_language() {
             ProjectLanguage::Rust => ("rust-analyzer", ToolKind::RustAnalyzer),
             ProjectLanguage::Cpp => ("clangd", ToolKind::Clangd),
         };
-
-        let already_running = self
-            .lsp_client
-            .as_ref()
-            .is_some_and(|c| c.server_name() == wanted_name);
-        if already_running {
+        if self.lsp_client.as_ref().is_some_and(|c| c.server_name() == wanted) {
             return;
         }
-
-        let Some(exe) = self.toolchains.path_of(tool_kind).map(Path::to_path_buf) else {
-            self.lsp_status = format!("LSP: {} (not installed)", wanted_name);
+        let Some(exe) = self.toolchains.path_of(kind).map(Path::to_path_buf) else {
+            self.lsp_status = format!("LSP: {} (miss)", wanted);
             return;
         };
-
-        match LspClient::start(wanted_name, &exe, &root) {
-            Ok(mut client) => {
-                if let Some(tab) = self.tabs.get(self.active_tab) {
-                    if let Some(p) = &tab.path {
-                        let lang_id = match tab.language {
-                            ProjectLanguage::Rust => "rust",
-                            ProjectLanguage::Cpp => "cpp",
-                        };
-                        let _ = client.did_open(p, lang_id, &tab.content);
-                    }
+        if let Ok(mut client) = LspClient::start(wanted, &exe, &root) {
+            if let Some(tab) = self.tabs.get(self.active_tab) {
+                if let Some(p) = &tab.path {
+                    let lid = match tab.language {
+                        ProjectLanguage::Rust => "rust",
+                        ProjectLanguage::Cpp => "cpp",
+                    };
+                    let _ = client.did_open(p, lid, &tab.content);
                 }
-                self.lsp_status = format!("LSP: {} ...", wanted_name);
-                self.lsp_client = Some(client);
             }
-            Err(e) => {
-                self.lsp_status = format!("LSP err: {}", wanted_name);
-                self.push_build_log(true, true, e);
-            }
+            self.lsp_status = format!("LSP: {}", wanted);
+            self.lsp_client = Some(client);
         }
     }
 
@@ -602,22 +736,10 @@ impl FerroApp {
             return;
         };
         let Some(path) = tab.path.clone() else {
-            self.status_message = self
-                .lang
-                .tr(
-                    "Сохраните файл на диск для работы автодополнения LSP.",
-                    "Save file to disk to use LSP autocomplete.",
-                )
-                .to_string();
             return;
         };
         let line = tab.content.lines().count().saturating_sub(1) as u32;
-        let col = tab
-            .content
-            .lines()
-            .last()
-            .map(|l| l.len() as u32)
-            .unwrap_or(0);
+        let col = tab.content.lines().last().map(|l| l.len() as u32).unwrap_or(0);
         if let Some(client) = &mut self.lsp_client {
             let _ = client.did_change(&path, &tab.content);
             let _ = client.request_completion(&path, line, col);
@@ -635,36 +757,25 @@ impl FerroApp {
                 .set_file_name(&tab.title)
                 .save_file()
         };
-
         if let Some(path) = target_path {
-            match std::fs::write(&path, &tab.content) {
-                Ok(()) => {
-                    tab.title = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| tab.title.clone());
-                    tab.language = ProjectLanguage::from_extension(&path);
-                    tab.path = Some(path.clone());
-                    tab.dirty = false;
-                    let content_copy = tab.content.clone();
-                    self.status_message = format!(
-                        "{}: {}",
-                        self.lang.tr("Сохранено", "Saved"),
-                        path.display()
-                    );
-                    if self.project_root.is_none() {
-                        if let Some(parent) = path.parent() {
-                            self.set_project_root(parent.to_path_buf());
-                        }
-                    } else {
-                        self.reload_project_files();
+            if std::fs::write(&path, &tab.content).is_ok() {
+                tab.title = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| tab.title.clone());
+                tab.language = ProjectLanguage::from_extension(&path);
+                tab.path = Some(path.clone());
+                tab.dirty = false;
+                let content_copy = tab.content.clone();
+                if self.project_root.is_none() {
+                    if let Some(parent) = path.parent() {
+                        self.set_project_root(parent.to_path_buf());
                     }
-                    if let Some(client) = &mut self.lsp_client {
-                        let _ = client.did_change(&path, &content_copy);
-                    }
+                } else {
+                    self.reload_project_files();
                 }
-                Err(e) => {
-                    self.status_message = format!("Save error: {}", e);
+                if let Some(client) = &mut self.lsp_client {
+                    let _ = client.did_change(&path, &content_copy);
                 }
             }
         }
@@ -672,10 +783,7 @@ impl FerroApp {
 
     fn open_file_dialog(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .add_filter(
-                "Code & Config",
-                &["rs", "ino", "cpp", "c", "h", "hpp", "toml", "json"],
-            )
+            .add_filter("Code", &["rs", "ino", "cpp", "c", "h", "hpp", "toml", "json"])
             .pick_file()
         {
             self.open_file_in_tab(&path);
@@ -708,10 +816,12 @@ impl FerroApp {
 
     fn set_project_root(&mut self, dir: PathBuf) {
         self.project_root = Some(dir.clone());
-        self.settings.last_project_dir = Some(dir);
+        self.settings.last_project_dir = Some(dir.clone());
         let _ = self.settings.save();
         self.reload_project_files();
+        self.sidebar_open = true;
         self.sidebar_tab = SidebarTab::Files;
+        let _ = self.terminal.start(Some(&dir), self.settings.mcp_port);
         self.ensure_lsp_for_active_tab();
     }
 
@@ -724,47 +834,33 @@ impl FerroApp {
     }
 
     fn open_file_in_tab(&mut self, path: &Path) {
-        if let Some(idx) = self
-            .tabs
-            .iter()
-            .position(|t| t.path.as_deref() == Some(path))
-        {
+        if let Some(idx) = self.tabs.iter().position(|t| t.path.as_deref() == Some(path)) {
             self.active_tab = idx;
             return;
         }
-        match std::fs::read_to_string(path) {
-            Ok(content) => {
-                let title = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "untitled".to_string());
-                let language = ProjectLanguage::from_extension(path);
-                let content_clone = content.clone();
-                self.tabs.push(EditorTab {
-                    title,
-                    path: Some(path.to_path_buf()),
-                    content,
-                    language,
-                    dirty: false,
-                    highlighted_line: None,
-                });
-                self.active_tab = self.tabs.len() - 1;
-                self.status_message = format!(
-                    "{}: {}",
-                    self.lang.tr("Открыт файл", "Opened file"),
-                    path.display()
-                );
-                self.ensure_lsp_for_active_tab();
-                if let Some(client) = &mut self.lsp_client {
-                    let lang_id = match language {
-                        ProjectLanguage::Rust => "rust",
-                        ProjectLanguage::Cpp => "cpp",
-                    };
-                    let _ = client.did_open(path, lang_id, &content_clone);
-                }
-            }
-            Err(e) => {
-                self.status_message = format!("Open error: {}", e);
+        if let Ok(content) = std::fs::read_to_string(path) {
+            let title = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "untitled".into());
+            let language = ProjectLanguage::from_extension(path);
+            let copy = content.clone();
+            self.tabs.push(EditorTab {
+                title,
+                path: Some(path.to_path_buf()),
+                content,
+                language,
+                dirty: false,
+                highlighted_line: None,
+            });
+            self.active_tab = self.tabs.len() - 1;
+            self.ensure_lsp_for_active_tab();
+            if let Some(client) = &mut self.lsp_client {
+                let lid = match language {
+                    ProjectLanguage::Rust => "rust",
+                    ProjectLanguage::Cpp => "cpp",
+                };
+                let _ = client.did_open(path, lid, &copy);
             }
         }
     }
@@ -773,94 +869,43 @@ impl FerroApp {
         let candidate = PathBuf::from(&diag.file);
         let resolved = if candidate.is_file() {
             Some(candidate)
-        } else if let Some(root) = &self.project_root {
-            let joined = root.join(&diag.file);
-            if joined.is_file() {
-                Some(joined)
-            } else {
-                None
-            }
         } else {
-            None
+            self.project_root
+                .as_ref()
+                .map(|r| r.join(&diag.file))
+                .filter(|p| p.is_file())
         };
-
-        if let Some(path) = resolved {
-            self.open_file_in_tab(&path);
+        if let Some(p) = resolved {
+            self.open_file_in_tab(&p);
         }
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             tab.highlighted_line = Some(diag.line);
         }
-        self.status_message = format!(
-            "{}: {}:{} — {}",
-            self.lang.tr("Переход к строке", "Jump to line"),
-            diag.file,
-            diag.line,
-            diag.message
-        );
     }
 
     fn load_template_in_editor(&mut self, template_id: &str, save_to_disk: bool) {
         if let Some(tpl) = builtin_templates().iter().find(|t| t.id == template_id) {
             self.selected_board_id = tpl.default_board_id.to_string();
             self.sync_pinout_to_board(tpl.default_board_id);
-
             if save_to_disk {
-                if let Some(dir) = rfd::FileDialog::new()
-                    .set_title(
-                        self.lang
-                            .tr("Выберите папку для нового проекта", "Select folder for new project"),
-                    )
-                    .pick_folder()
-                {
-                    match create_project_from_template(tpl, &dir) {
-                        Ok(main_path) => {
-                            self.set_project_root(dir);
-                            self.open_file_in_tab(&main_path);
-                            self.status_message =
-                                format!("{} «{}»", self.lang.tr("Создан проект", "Created project"), tpl.name);
-                        }
-                        Err(e) => self.status_message = format!("Error: {}", e),
+                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                    if let Ok(main_path) = create_project_from_template(tpl, &dir) {
+                        self.set_project_root(dir);
+                        self.open_file_in_tab(&main_path);
                     }
                 }
             } else {
                 let main_content = tpl
                     .files
                     .iter()
-                    .find(|(name, _)| *name == tpl.main_file_name)
-                    .map(|(_, content)| *content)
+                    .find(|(n, _)| *n == tpl.main_file_name)
+                    .map(|(_, c)| *c)
                     .unwrap_or("");
                 self.tabs.push(EditorTab {
                     title: tpl.main_file_name.to_string(),
                     path: None,
                     content: main_content.to_string(),
                     language: tpl.language,
-                    dirty: true,
-                    highlighted_line: None,
-                });
-                self.active_tab = self.tabs.len() - 1;
-            }
-            return;
-        }
-
-        // Plugin custom templates
-        if let Some(custom) = self
-            .extensions
-            .enabled_custom_templates()
-            .into_iter()
-            .find(|t| t.id == template_id)
-        {
-            self.selected_board_id = custom.default_board_id.clone();
-            if let Some(main) = custom
-                .files
-                .iter()
-                .find(|f| f.path == custom.main_file_name)
-                .or_else(|| custom.files.first())
-            {
-                self.tabs.push(EditorTab {
-                    title: custom.main_file_name,
-                    path: None,
-                    content: main.content.clone(),
-                    language: custom.language,
                     dirty: true,
                     highlighted_line: None,
                 });
@@ -873,52 +918,33 @@ impl FerroApp {
         if self.build_rx.is_some() {
             return;
         }
-
         if let Some(tab) = self.tabs.get(self.active_tab) {
             if tab.path.is_some() && tab.dirty {
                 self.save_active_tab();
             }
         }
-
         self.diagnostics.clear();
         self.diag_parser = DiagnosticParser::new();
+        self.bottom_open = true;
         self.bottom_tab = BottomTab::BuildLog;
         let lang = self.active_language();
 
-        // Auto-release Serial Monitor before flashing & remember to reconnect after!
         if upload {
             if let Some((port, baud)) = self.serial.active_connection() {
                 self.serial_reconnect_after_flash = Some((port, baud));
                 self.serial.disconnect();
-                self.push_build_log(
-                    true,
-                    false,
-                    self.lang
-                        .tr(
-                            "Serial Monitor временно отключён для прошивки (переподключится автоматически).",
-                            "Serial Monitor temporarily paused for flashing (will auto-reconnect).",
-                        )
-                        .to_string(),
-                );
             }
         }
 
         let project_dir = match lang {
             ProjectLanguage::Cpp => {
-                if let Some(path) = self
-                    .tabs
-                    .get(self.active_tab)
-                    .and_then(|t| t.path.clone())
-                {
-                    path.parent()
-                        .map(Path::to_path_buf)
-                        .unwrap_or_else(|| PathBuf::from("."))
+                if let Some(path) = self.tabs.get(self.active_tab).and_then(|t| t.path.clone()) {
+                    path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."))
                 } else {
                     let tmp = std::env::temp_dir().join("ferro_ide_scratch_sketch");
                     let _ = std::fs::create_dir_all(&tmp);
-                    let ino = tmp.join("ferro_ide_scratch_sketch.ino");
                     if let Some(tab) = self.tabs.get(self.active_tab) {
-                        let _ = std::fs::write(&ino, &tab.content);
+                        let _ = std::fs::write(tmp.join("ferro_ide_scratch_sketch.ino"), &tab.content);
                     }
                     tmp
                 }
@@ -927,16 +953,7 @@ impl FerroApp {
                 if let Some(root) = self.project_root.clone() {
                     root
                 } else {
-                    self.push_build_log(
-                        true,
-                        true,
-                        self.lang
-                            .tr(
-                                "Создайте или откройте папку Rust-проекта с Cargo.toml (кнопка «Новый проект»).",
-                                "Create or open a Rust project folder with Cargo.toml (New Project button).",
-                            )
-                            .to_string(),
-                    );
+                    self.push_build_log(true, true, "Open/create a Rust folder with Cargo.toml first.".into());
                     self.build_state = BuildState::Failed;
                     return;
                 }
@@ -944,46 +961,15 @@ impl FerroApp {
         };
 
         let devices = self.current_devices();
-        let uf2_drive = self
-            .selected_device_idx
-            .and_then(|i| devices.get(i))
-            .and_then(|d| match &d.connection {
-                DeviceConnection::Uf2Drive(p) => Some(p.clone()),
-                _ => None,
-            })
-            .or_else(|| {
-                devices.iter().find_map(|d| match &d.connection {
-                    DeviceConnection::Uf2Drive(p) => Some(p.clone()),
-                    _ => None,
-                })
-            });
-
+        let uf2_drive = devices.iter().find_map(|d| match &d.connection {
+            DeviceConnection::Uf2Drive(p) => Some(p.clone()),
+            _ => None,
+        });
         let custom_board = self
             .extensions
             .enabled_custom_boards()
             .into_iter()
             .find(|b| b.id == self.selected_board_id);
-
-        // Plugin pre/post hooks
-        let mut pre_hook = None;
-        let mut post_hook = None;
-        for p in self.extensions.plugins.iter().filter(|p| p.enabled) {
-            if upload {
-                if p.manifest.contributes.hooks.pre_flash.is_some() {
-                    pre_hook = p.manifest.contributes.hooks.pre_flash.clone();
-                }
-                if p.manifest.contributes.hooks.post_flash.is_some() {
-                    post_hook = p.manifest.contributes.hooks.post_flash.clone();
-                }
-            } else {
-                if p.manifest.contributes.hooks.pre_build.is_some() {
-                    pre_hook = p.manifest.contributes.hooks.pre_build.clone();
-                }
-                if p.manifest.contributes.hooks.post_build.is_some() {
-                    post_hook = p.manifest.contributes.hooks.post_build.clone();
-                }
-            }
-        }
 
         let req = BuildRequest {
             language: lang,
@@ -994,10 +980,9 @@ impl FerroApp {
             port: Some(self.serial_port_override.trim().to_string()),
             uf2_drive,
             upload,
-            pre_hook,
-            post_hook,
+            pre_hook: None,
+            post_hook: None,
         };
-
         self.build_rx = Some(spawn_build_or_flash(req, self.toolchains.clone()));
     }
 
@@ -1030,12 +1015,11 @@ impl FerroApp {
                 .unwrap_or("")
                 .to_string(),
         );
-
-        let args = cmd.expand_args(&vars);
+        self.bottom_open = true;
         self.bottom_tab = BottomTab::BuildLog;
         self.build_rx = Some(TaskRunner::spawn(
             PathBuf::from(&cmd.program),
-            args,
+            cmd.expand_args(&vars),
             self.project_root.clone(),
         ));
     }
@@ -1057,23 +1041,19 @@ impl FerroApp {
         self.lib_loading = true;
         let query = self.lib_query.clone();
         let tab = self.lib_tab;
-        let arduino_cli = self
-            .toolchains
-            .path_of(ToolKind::ArduinoCli)
-            .map(Path::to_path_buf);
-        let project_root = self.project_root.clone();
-
+        let cli = self.toolchains.path_of(ToolKind::ArduinoCli).map(Path::to_path_buf);
+        let root = self.project_root.clone();
         let (tx, rx) = mpsc::channel();
         self.lib_search_rx = Some(rx);
 
         thread::spawn(move || {
             let res = match tab {
-                LibManagerTab::CppArduino => match arduino_cli {
-                    Some(cli) => {
+                LibManagerTab::CppArduino => match cli {
+                    Some(c) => {
                         let out = if installed_only {
-                            list_installed_arduino_libs(&cli)
+                            list_installed_arduino_libs(&c)
                         } else {
-                            search_arduino_libs(&cli, &query)
+                            search_arduino_libs(&c, &query)
                         };
                         match out {
                             Ok(v) => PackageSearchResult::Ok(v),
@@ -1084,11 +1064,9 @@ impl FerroApp {
                 },
                 LibManagerTab::RustCrates => {
                     if installed_only {
-                        match project_root {
-                            Some(root) => PackageSearchResult::Ok(list_project_rust_deps(&root)),
-                            None => PackageSearchResult::Err(
-                                "Open a Rust project folder with Cargo.toml first".into(),
-                            ),
+                        match root {
+                            Some(r) => PackageSearchResult::Ok(list_project_rust_deps(&r)),
+                            None => PackageSearchResult::Err("Open a Rust project folder first".into()),
                         }
                     } else {
                         match search_rust_crates(&query) {
@@ -1102,555 +1080,13 @@ impl FerroApp {
         });
     }
 
-    fn ui_top_toolbar(&mut self, ctx: &egui::Context) {
-        let devices = self.current_devices();
-        let lang = self.lang;
-        let accent = self.palette.accent;
-        let toolbar_bg = self.palette.bg_toolbar;
-
-        egui::TopBottomPanel::top("top_toolbar")
-            .frame(
-                egui::Frame::NONE
-                    .fill(toolbar_bg)
-                    .inner_margin(egui::Margin::symmetric(10, 6)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("FerroIDE").strong().size(16.0).color(accent));
-
-                    let code_lang = self.active_language();
-                    let lang_color = match code_lang {
-                        ProjectLanguage::Rust => Color32::from_rgb(235, 115, 58),
-                        ProjectLanguage::Cpp => Color32::from_rgb(76, 158, 240),
-                    };
-                    ui.label(
-                        RichText::new(format!("[{}]", code_lang.label()))
-                            .strong()
-                            .color(lang_color),
-                    );
-
-                    ui.separator();
-
-                    let busy = self.build_rx.is_some();
-                    if ui
-                        .add_enabled(
-                            !busy,
-                            egui::Button::new(lang.tr("✓ Проверить", "✓ Verify")),
-                        )
-                        .clicked()
-                    {
-                        self.trigger_verify_or_upload(false);
-                    }
-
-                    if ui
-                        .add_enabled(
-                            !busy,
-                            egui::Button::new(
-                                RichText::new(lang.tr("⚡ Прошить", "⚡ Upload"))
-                                    .color(accent)
-                                    .strong(),
-                            ),
-                        )
-                        .clicked()
-                    {
-                        self.trigger_verify_or_upload(true);
-                    }
-
-                    ui.separator();
-
-                    // Board selector (Built-in + Plugin Custom Boards)
-                    let custom_boards = self.extensions.enabled_custom_boards();
-                    let current_board_name = find_board_by_id(&self.selected_board_id)
-                        .map(|b| b.name.to_string())
-                        .or_else(|| {
-                            custom_boards
-                                .iter()
-                                .find(|b| b.id == self.selected_board_id)
-                                .map(|b| b.name.clone())
-                        })
-                        .unwrap_or_else(|| lang.tr("Выберите плату", "Select board").to_string());
-
-                    egui::ComboBox::from_id_salt("board_selector")
-                        .width(210.0)
-                        .selected_text(current_board_name)
-                        .show_ui(ui, |ui| {
-                            let families = [
-                                BoardFamily::ArduinoAvr,
-                                BoardFamily::ArduinoArm,
-                                BoardFamily::RaspberryPiMcu,
-                                BoardFamily::RaspberryPiSbc,
-                                BoardFamily::Espressif,
-                                BoardFamily::Stm32,
-                            ];
-                            for fam in families {
-                                ui.label(
-                                    RichText::new(fam.to_string())
-                                        .strong()
-                                        .size(11.5)
-                                        .color(self.palette.text_muted),
-                                );
-                                for board in board_catalog().iter().filter(|b| b.family == fam) {
-                                    if ui
-                                        .selectable_value(
-                                            &mut self.selected_board_id,
-                                            board.id.to_string(),
-                                            format!("{} ({})", board.name, board.mcu),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.serial_baud = board.default_baud;
-                                        self.sync_pinout_to_board(board.id);
-                                    }
-                                }
-                                ui.separator();
-                            }
-                            if !custom_boards.is_empty() {
-                                ui.label(
-                                    RichText::new(lang.tr("Платы из плагинов", "Plugin Boards"))
-                                        .strong()
-                                        .color(accent),
-                                );
-                                for cb in &custom_boards {
-                                    if ui
-                                        .selectable_value(
-                                            &mut self.selected_board_id,
-                                            cb.id.clone(),
-                                            format!("{} ({})", cb.name, cb.mcu),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.serial_baud = cb.default_baud;
-                                    }
-                                }
-                            }
-                        });
-
-                    // Device / COM port selector
-                    let selected_dev_label = self
-                        .selected_device_idx
-                        .and_then(|i| devices.get(i))
-                        .map(DetectedDevice::short_label)
-                        .unwrap_or_else(|| {
-                            if devices.is_empty() {
-                                lang.tr("Нет плат USB", "No USB boards").to_string()
-                            } else {
-                                lang.tr("Выберите COM / UF2", "Select COM / UF2").to_string()
-                            }
-                        });
-
-                    egui::ComboBox::from_id_salt("device_selector")
-                        .width(210.0)
-                        .selected_text(selected_dev_label)
-                        .show_ui(ui, |ui| {
-                            if devices.is_empty() {
-                                ui.label(lang.tr("Платы не обнаружены", "No devices detected"));
-                            } else {
-                                for (idx, dev) in devices.iter().enumerate() {
-                                    let selected = self.selected_device_idx == Some(idx);
-                                    if ui.selectable_label(selected, dev.short_label()).clicked() {
-                                        self.select_device(idx, dev);
-                                    }
-                                }
-                            }
-                        });
-
-                    if ui
-                        .button("🔄")
-                        .on_hover_text(lang.tr("Сканировать COM/UF2", "Scan COM/UF2"))
-                        .clicked()
-                    {
-                        self.refresh_devices_now();
-                    }
-
-                    ui.separator();
-
-                    // Project menu
-                    ui.menu_button(lang.tr("📄 Проект", "📄 Project"), |ui| {
-                        ui.label(
-                            RichText::new(lang.tr("Открыть шаблон в редакторе:", "Open template in tab:"))
-                                .small(),
-                        );
-                        for tpl in builtin_templates() {
-                            if ui.button(tpl.name).clicked() {
-                                self.load_template_in_editor(tpl.id, false);
-                                ui.close_menu();
-                            }
-                        }
-                        for ct in self.extensions.enabled_custom_templates() {
-                            if ui.button(format!("[Plugin] {}", ct.name)).clicked() {
-                                self.load_template_in_editor(&ct.id, false);
-                                ui.close_menu();
-                            }
-                        }
-                        ui.separator();
-                        ui.label(
-                            RichText::new(lang.tr("Создать папку проекта на диске:", "Scaffold project folder:"))
-                                .small(),
-                        );
-                        for tpl in builtin_templates() {
-                            if ui.button(format!("📁 {}", tpl.name)).clicked() {
-                                self.load_template_in_editor(tpl.id, true);
-                                ui.close_menu();
-                            }
-                        }
-                    });
-
-                    if ui.button(lang.tr("📂 Папка", "📂 Open")).clicked() {
-                        self.open_folder_dialog();
-                    }
-                    if ui.button(lang.tr("📄 Файл", "📄 File")).clicked() {
-                        self.open_file_dialog();
-                    }
-                    if ui.button(lang.tr("💾 Сохранить", "💾 Save")).clicked() {
-                        self.save_active_tab();
-                    }
-
-                    ui.separator();
-
-                    // Command Palette button (VS Code style)
-                    if ui
-                        .button("⌘")
-                        .on_hover_text(lang.tr(
-                            "Палитра команд (Ctrl+Shift+P)",
-                            "Command Palette (Ctrl+Shift+P)",
-                        ))
-                        .clicked()
-                    {
-                        self.show_command_palette = !self.show_command_palette;
-                        self.palette_query.clear();
-                    }
-
-                    // Quick Language toggle (Auto / RU / EN)
-                    egui::ComboBox::from_id_salt("lang_selector")
-                        .width(82.0)
-                        .selected_text(match self.settings.language_pref {
-                            LanguagePreference::Auto => {
-                                format!("🌐 {}", self.lang.code().to_uppercase())
-                            }
-                            LanguagePreference::Ru => "🇷🇺 RU".to_string(),
-                            LanguagePreference::En => "🇺🇸 EN".to_string(),
-                        })
-                        .show_ui(ui, |ui| {
-                            for pref in [
-                                LanguagePreference::Auto,
-                                LanguagePreference::Ru,
-                                LanguagePreference::En,
-                            ] {
-                                if ui
-                                    .selectable_label(
-                                        self.settings.language_pref == pref,
-                                        pref.label(self.lang),
-                                    )
-                                    .clicked()
-                                {
-                                    self.set_language_pref(pref);
-                                }
-                            }
-                        });
-                });
-            });
-    }
-
-    fn ui_left_sidebar(&mut self, ctx: &egui::Context) {
-        let devices = self.current_devices();
-        let lang = self.lang;
-
-        egui::SidePanel::left("left_sidebar")
-            .resizable(true)
-            .default_width(310.0)
-            .min_width(225.0)
-            .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(
-                        &mut self.sidebar_tab,
-                        SidebarTab::Devices,
-                        format!("🔌 {} ({})", lang.tr("Платы", "Boards"), devices.len()),
-                    );
-                    ui.selectable_value(
-                        &mut self.sidebar_tab,
-                        SidebarTab::Files,
-                        lang.tr("📁 Файлы", "📁 Files"),
-                    );
-                    ui.selectable_value(
-                        &mut self.sidebar_tab,
-                        SidebarTab::Libraries,
-                        lang.tr("📦 Либы", "📦 Libs"),
-                    );
-                    ui.selectable_value(
-                        &mut self.sidebar_tab,
-                        SidebarTab::Toolchains,
-                        lang.tr("🔧 Тулчейны", "🔧 Tools"),
-                    );
-                    ui.selectable_value(
-                        &mut self.sidebar_tab,
-                        SidebarTab::Extensions,
-                        lang.tr("🧩 Плагины", "🧩 Plugins"),
-                    );
-                    ui.selectable_value(
-                        &mut self.sidebar_tab,
-                        SidebarTab::RemoteDebug,
-                        "🍓 RPi / Debug",
-                    );
-                });
-                ui.separator();
-
-                match self.sidebar_tab {
-                    SidebarTab::Devices => self.ui_devices_panel(ui, &devices),
-                    SidebarTab::Files => self.ui_files_panel(ui),
-                    SidebarTab::Libraries => self.ui_libraries_panel(ui),
-                    SidebarTab::Toolchains => self.ui_toolchains_panel(ui),
-                    SidebarTab::Extensions => self.ui_extensions_panel(ctx, ui),
-                    SidebarTab::RemoteDebug => self.ui_remote_debug_panel(ui),
-                }
-            });
-    }
-
-    fn ui_devices_panel(&mut self, ui: &mut Ui, devices: &[DetectedDevice]) {
-        let lang = self.lang;
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(lang.tr("Автопоиск каждые 2 сек", "Auto-scan every 2s"))
-                    .small()
-                    .weak(),
-            );
-            if ui.small_button(lang.tr("Сканировать", "Scan")).clicked() {
-                self.refresh_devices_now();
-            }
-        });
-        ui.add_space(4.0);
-
-        ScrollArea::vertical().show(ui, |ui| {
-            if devices.is_empty() {
-                ui.group(|ui| {
-                    ui.label(
-                        RichText::new(lang.tr(
-                            "Подключённые платы не обнаружены",
-                            "No connected boards detected",
-                        ))
-                        .strong()
-                        .color(Color32::from_rgb(230, 180, 110)),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(lang.tr(
-                            "• Подключите Arduino (Uno/Nano/Mega/R4) по USB — COM-порт появится автоматически.\n\
-                             • Для Raspberry Pi Pico / Pico 2 зажмите BOOTSEL при подключении USB — определится UF2-диск.",
-                            "• Plug Arduino (Uno/Nano/Mega/R4) via USB — COM port appears automatically.\n\
-                             • For Raspberry Pi Pico / Pico 2 hold BOOTSEL while plugging USB — UF2 drive is detected automatically.",
-                        ))
-                        .small()
-                        .weak(),
-                    );
-                });
-                return;
-            }
-
-            for (idx, dev) in devices.iter().enumerate() {
-                let is_selected = self.selected_device_idx == Some(idx);
-                let stroke_color = if is_selected {
-                    self.palette.accent
-                } else {
-                    self.palette.border
-                };
-
-                egui::Frame::NONE
-                    .fill(self.palette.bg_card)
-                    .stroke(egui::Stroke::new(1.0_f32, stroke_color))
-                    .corner_radius(6.0)
-                    .inner_margin(8.0)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let (badge, color) = match dev.confidence {
-                                DeviceConfidence::Exact => {
-                                    ("EXACT", Color32::from_rgb(100, 210, 130))
-                                }
-                                DeviceConfidence::UsbBridgeClone => {
-                                    ("CLONE", Color32::from_rgb(240, 190, 90))
-                                }
-                                DeviceConfidence::UnknownSerial => {
-                                    ("PORT", Color32::from_rgb(150, 160, 175))
-                                }
-                            };
-                            ui.label(RichText::new(format!("[{}]", badge)).strong().color(color));
-                            ui.label(RichText::new(dev.connection.display_label()).strong());
-                        });
-
-                        ui.label(RichText::new(&dev.display_name).size(13.0));
-                        if let Some(vp) = dev.vid_pid_hex() {
-                            ui.label(RichText::new(format!("USB VID:PID {}", vp)).small().weak());
-                        }
-                        if let Some(m) = &dev.manufacturer {
-                            ui.label(RichText::new(m).small().weak());
-                        }
-
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            if ui.small_button(lang.tr("Выбрать", "Select")).clicked() {
-                                self.select_device(idx, dev);
-                            }
-                            if let DeviceConnection::SerialPort(port) = &dev.connection {
-                                if ui.small_button("Serial").clicked() {
-                                    self.select_device(idx, dev);
-                                    self.bottom_tab = BottomTab::SerialMonitor;
-                                    if let Err(e) = self.serial.connect(port, self.serial_baud) {
-                                        self.status_message = e.to_string();
-                                    }
-                                }
-                            }
-                        });
-                    });
-                ui.add_space(6.0);
-            }
-        });
-    }
-
-    fn ui_files_panel(&mut self, ui: &mut Ui) {
-        let lang = self.lang;
-        if let Some(root) = self.project_root.clone() {
-            ui.label(RichText::new(root.display().to_string()).small().strong());
-            if ui.small_button(lang.tr("Обновить", "Refresh")).clicked() {
-                self.reload_project_files();
-            }
-            ui.separator();
-
-            let files = self.project_files.clone();
-            ScrollArea::vertical().show(ui, |ui| {
-                for file in &files {
-                    let rel = file
-                        .strip_prefix(&root)
-                        .unwrap_or(file)
-                        .display()
-                        .to_string();
-                    if ui.selectable_label(false, rel).clicked() {
-                        self.open_file_in_tab(file);
-                    }
-                }
-            });
-        } else {
-            ui.label(lang.tr("Папка проекта не открыта.", "No project folder open."));
-            ui.add_space(6.0);
-            if ui
-                .button(lang.tr("📂 Открыть папку проекта", "📂 Open Project Folder"))
-                .clicked()
-            {
-                self.open_folder_dialog();
-            }
-            ui.separator();
-            ui.label(RichText::new(lang.tr("Быстрые шаблоны:", "Quick Templates:")).strong());
-            for tpl in builtin_templates() {
-                if ui.button(tpl.name).clicked() {
-                    self.load_template_in_editor(tpl.id, false);
-                }
-            }
-        }
-    }
-
-    fn ui_libraries_panel(&mut self, ui: &mut Ui) {
-        let lang = self.lang;
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.lib_tab, LibManagerTab::CppArduino, "C++ (Arduino)");
-            ui.selectable_value(&mut self.lib_tab, LibManagerTab::RustCrates, "Rust (crates.io)");
-        });
-        ui.add_space(4.0);
-
-        ui.horizontal(|ui| {
-            let hint = match self.lib_tab {
-                LibManagerTab::CppArduino => "Servo, Wire, NeoPixel, BME280...",
-                LibManagerTab::RustCrates => "embedded-hal, embassy-rp, ssd1306...",
-            };
-            let resp = ui.add(
-                TextEdit::singleline(&mut self.lib_query)
-                    .desired_width(165.0)
-                    .hint_text(hint),
-            );
-            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if (ui.button(lang.tr("Поиск", "Search")).clicked() || enter) && !self.lib_loading {
-                self.start_library_search(false);
-            }
-        });
-
-        ui.horizontal(|ui| {
-            if ui
-                .small_button(lang.tr("📋 Установленные", "📋 Installed"))
-                .clicked()
-                && !self.lib_loading
-            {
-                self.start_library_search(true);
-            }
-            if self.lib_loading {
-                ui.spinner();
-            }
-        });
-        ui.separator();
-
-        let results = self.lib_results.clone();
-        ScrollArea::vertical().show(ui, |ui| {
-            if results.is_empty() {
-                ui.label(
-                    RichText::new(lang.tr(
-                        "Введите название библиотеки и нажмите «Поиск» или «Установленные».",
-                        "Type a library/crate name and click Search or Installed.",
-                    ))
-                    .small()
-                    .weak(),
-                );
-                return;
-            }
-
-            for item in &results {
-                egui::Frame::NONE
-                    .fill(self.palette.bg_card)
-                    .stroke(egui::Stroke::new(1.0_f32, self.palette.border))
-                    .corner_radius(5.0)
-                    .inner_margin(6.0)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(&item.name).strong());
-                            ui.label(RichText::new(&item.version).small().weak());
-                        });
-                        if !item.description.is_empty() {
-                            ui.label(RichText::new(&item.description).small().weak());
-                        }
-                        ui.add_space(3.0);
-                        ui.horizontal(|ui| {
-                            let busy = self.build_rx.is_some();
-                            if item.installed {
-                                if ui
-                                    .add_enabled(
-                                        !busy,
-                                        egui::Button::new(lang.tr("Удалить", "Remove")).small(),
-                                    )
-                                    .clicked()
-                                {
-                                    self.install_or_remove_package(item, true);
-                                }
-                            } else if ui
-                                .add_enabled(
-                                    !busy,
-                                    egui::Button::new(lang.tr("⬇ Установить", "⬇ Install")).small(),
-                                )
-                                .clicked()
-                            {
-                                self.install_or_remove_package(item, false);
-                            }
-                        });
-                    });
-                ui.add_space(4.0);
-            }
-        });
-    }
-
     fn install_or_remove_package(&mut self, item: &PackageItem, remove: bool) {
+        self.bottom_open = true;
         self.bottom_tab = BottomTab::BuildLog;
         match self.lib_tab {
             LibManagerTab::CppArduino => {
-                if let Some(cli) = self
-                    .toolchains
-                    .path_of(ToolKind::ArduinoCli)
-                    .map(Path::to_path_buf)
-                {
-                    self.build_rx =
-                        Some(spawn_install_arduino_lib(cli, item.name.clone(), remove));
+                if let Some(cli) = self.toolchains.path_of(ToolKind::ArduinoCli).map(Path::to_path_buf) {
+                    self.build_rx = Some(spawn_install_arduino_lib(cli, item.name.clone(), remove));
                 }
             }
             LibManagerTab::RustCrates => {
@@ -1665,45 +1101,785 @@ impl FerroApp {
                         Some(item.version.clone()),
                         remove,
                     ));
-                } else {
-                    self.push_build_log(
-                        true,
-                        true,
-                        self.lang
-                            .tr(
-                                "Откройте папку Rust-проекта с Cargo.toml для добавления крейта.",
-                                "Open a Rust project folder with Cargo.toml to add crates.",
-                            )
-                            .to_string(),
-                    );
                 }
             }
         }
     }
 
+    // ==================== MODERN WORKBENCH UI ====================
+
+    /// Sleek modern top command bar — pure icon-only buttons + centered Command Bar + Target Pill.
+    fn ui_top_command_bar(&mut self, ctx: &egui::Context) {
+        let devices = self.current_devices();
+        let lang = self.lang;
+        let palette = self.palette;
+
+        egui::TopBottomPanel::top("top_command_bar")
+            .exact_height(42.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.bg_toolbar)
+                    .inner_margin(egui::Margin::symmetric(10, 6)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    // Left: Compact Brand + Icon-Only Action Buttons
+                    ui.label(
+                        RichText::new("◆")
+                            .size(16.0)
+                            .color(palette.accent),
+                    );
+                    ui.add_space(4.0);
+
+                    let busy = self.build_rx.is_some();
+                    if icon_button(
+                        ui,
+                        Icon::Check,
+                        &palette,
+                        false,
+                        !busy,
+                        Some(Color32::from_rgb(100, 220, 140)),
+                        lang.tr("Проверить / Собрать проект (Verify)", "Verify / Build Project"),
+                    )
+                    .clicked()
+                    {
+                        self.trigger_verify_or_upload(false);
+                    }
+                    if icon_button(
+                        ui,
+                        Icon::Bolt,
+                        &palette,
+                        false,
+                        !busy,
+                        Some(palette.accent),
+                        lang.tr("Собрать и прошить устройство (Upload)", "Build & Flash Device"),
+                    )
+                    .clicked()
+                    {
+                        self.trigger_verify_or_upload(true);
+                    }
+
+                    ui.separator();
+
+                    // Icon-only New Project popup
+                    let new_btn = icon_button(
+                        ui,
+                        Icon::FilePlus,
+                        &palette,
+                        false,
+                        true,
+                        None,
+                        lang.tr("Новый проект из шаблона", "New project from template"),
+                    );
+                    let popup_id = ui.make_persistent_id("new_tpl_popup");
+                    if new_btn.clicked() {
+                        ui.memory_mut(|m| m.toggle_popup(popup_id));
+                    }
+                    egui::popup_below_widget(
+                        ui,
+                        popup_id,
+                        &new_btn,
+                        egui::PopupCloseBehavior::CloseOnClick,
+                        |ui| {
+                            ui.set_min_width(250.0);
+                            ui.label(RichText::new(lang.tr("Открыть в редакторе:", "Open in tab:")).small().weak());
+                            for tpl in builtin_templates() {
+                                if ui.button(tpl.name).clicked() {
+                                    self.load_template_in_editor(tpl.id, false);
+                                }
+                            }
+                            ui.separator();
+                            ui.label(RichText::new(lang.tr("Создать папку на диске:", "Create folder on disk:")).small().weak());
+                            for tpl in builtin_templates() {
+                                if ui.button(format!("+ {}", tpl.name)).clicked() {
+                                    self.load_template_in_editor(tpl.id, true);
+                                }
+                            }
+                        },
+                    );
+
+                    if icon_button(
+                        ui,
+                        Icon::Folder,
+                        &palette,
+                        false,
+                        true,
+                        None,
+                        lang.tr("Открыть папку проекта", "Open project folder"),
+                    )
+                    .clicked()
+                    {
+                        self.open_folder_dialog();
+                    }
+                    if icon_button(
+                        ui,
+                        Icon::File,
+                        &palette,
+                        false,
+                        true,
+                        None,
+                        lang.tr("Открыть файл", "Open file"),
+                    )
+                    .clicked()
+                    {
+                        self.open_file_dialog();
+                    }
+                    if icon_button(
+                        ui,
+                        Icon::Save,
+                        &palette,
+                        false,
+                        true,
+                        None,
+                        lang.tr("Сохранить файл (Ctrl+S)", "Save file (Ctrl+S)"),
+                    )
+                    .clicked()
+                    {
+                        self.save_active_tab();
+                    }
+
+                    ui.separator();
+
+                    // Center Command Palette trigger pill (Zed/VS Code style)
+                    let pill_w = (ui.available_width() - 510.0).clamp(160.0, 320.0);
+                    let (pill_rect, pill_resp) =
+                        ui.allocate_exact_size(Vec2::new(pill_w, 26.0), egui::Sense::click());
+                    ui.painter().rect_filled(
+                        pill_rect,
+                        CornerRadius::same(7),
+                        if pill_resp.hovered() {
+                            palette.bg_card
+                        } else {
+                            palette.bg_editor
+                        },
+                    );
+                    ui.painter().rect_stroke(
+                        pill_rect,
+                        CornerRadius::same(7),
+                        Stroke::new(1.0_f32, palette.border),
+                        egui::StrokeKind::Inside,
+                    );
+                    crate::icons::paint_icon(
+                        ui.painter(),
+                        egui::Rect::from_min_size(
+                            egui::Pos2::new(pill_rect.left() + 8.0, pill_rect.center().y - 6.5),
+                            Vec2::splat(13.0),
+                        ),
+                        Icon::Search,
+                        palette.text_muted,
+                    );
+                    ui.painter().text(
+                        egui::Pos2::new(pill_rect.left() + 28.0, pill_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        lang.tr("FerroIDE · Команды (Ctrl+Shift+P)", "FerroIDE · Commands (Ctrl+Shift+P)"),
+                        FontId::proportional(12.0),
+                        palette.text_muted,
+                    );
+                    if pill_resp.clicked() {
+                        self.show_command_palette = true;
+                        self.palette_query.clear();
+                    }
+
+                    // Right: Hardware target selectors + Refresh + MCP + Settings icons
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icon_button(
+                            ui,
+                            Icon::Settings,
+                            &palette,
+                            self.settings_dialog.open,
+                            true,
+                            None,
+                            lang.tr("Настройки (Ctrl+,)", "Settings (Ctrl+,)"),
+                        )
+                        .clicked()
+                        {
+                            self.settings_dialog.open = !self.settings_dialog.open;
+                        }
+
+                        // Live MCP Bridge icon button
+                        let mcp_online = self.mcp_bridge.is_some();
+                        if icon_button(
+                            ui,
+                            Icon::Sparkle,
+                            &palette,
+                            self.settings_dialog.open
+                                && self.settings_dialog.page == SettingsPage::McpAi,
+                            true,
+                            Some(if mcp_online {
+                                Color32::from_rgb(95, 225, 140)
+                            } else {
+                                palette.text_muted
+                            }),
+                            &if mcp_online {
+                                format!(
+                                    "MCP Live Bridge ON (127.0.0.1:{}) — {}",
+                                    self.settings.mcp_port,
+                                    lang.tr("нажмите для настройки AI/MCP", "click to configure AI/MCP")
+                                )
+                            } else {
+                                lang.tr("MCP-мост выключен — открыть настройки", "MCP Bridge off — open settings")
+                                    .to_string()
+                            },
+                        )
+                        .clicked()
+                        {
+                            self.settings_dialog.page = SettingsPage::McpAi;
+                            self.settings_dialog.open = true;
+                        }
+
+                        if icon_button(
+                            ui,
+                            Icon::Refresh,
+                            &palette,
+                            false,
+                            true,
+                            None,
+                            lang.tr("Сканировать COM-порты и UF2-диски", "Scan COM ports & UF2 drives"),
+                        )
+                        .clicked()
+                        {
+                            self.refresh_devices_now();
+                        }
+
+                        // Compact Device / COM selector
+                        let dev_lbl = self
+                            .selected_device_idx
+                            .and_then(|i| devices.get(i))
+                            .map(|d| d.connection.display_label())
+                            .unwrap_or_else(|| {
+                                if self.serial_port_override.is_empty() {
+                                    "USB —".into()
+                                } else {
+                                    self.serial_port_override.clone()
+                                }
+                            });
+                        egui::ComboBox::from_id_salt("top_dev_combo")
+                            .width(110.0)
+                            .selected_text(dev_lbl)
+                            .show_ui(ui, |ui| {
+                                if devices.is_empty() {
+                                    ui.label(lang.tr("Платы не найдены", "No devices"));
+                                } else {
+                                    for (idx, dev) in devices.iter().enumerate() {
+                                        if ui
+                                            .selectable_label(
+                                                self.selected_device_idx == Some(idx),
+                                                dev.short_label(),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.select_device(idx, dev);
+                                        }
+                                    }
+                                }
+                            });
+
+                        // Compact Board selector
+                        let board_lbl = find_board_by_id(&self.selected_board_id)
+                            .map(|b| b.name.to_string())
+                            .unwrap_or_else(|| self.selected_board_id.clone());
+                        egui::ComboBox::from_id_salt("top_board_combo")
+                            .width(175.0)
+                            .selected_text(board_lbl)
+                            .show_ui(ui, |ui| {
+                                for fam in [
+                                    BoardFamily::ArduinoAvr,
+                                    BoardFamily::ArduinoArm,
+                                    BoardFamily::RaspberryPiMcu,
+                                    BoardFamily::RaspberryPiSbc,
+                                    BoardFamily::Espressif,
+                                    BoardFamily::Stm32,
+                                ] {
+                                    ui.label(RichText::new(fam.to_string()).small().weak());
+                                    for b in board_catalog().iter().filter(|b| b.family == fam) {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.selected_board_id,
+                                                b.id.to_string(),
+                                                format!("{} ({})", b.name, b.mcu),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.serial_baud = b.default_baud;
+                                            self.sync_pinout_to_board(b.id);
+                                        }
+                                    }
+                                    ui.separator();
+                                }
+                            });
+                    });
+                });
+            });
+    }
+
+    /// Slim Far-Left Activity Rail (icon-only, click active icon to collapse drawer).
+    fn ui_activity_rail(&mut self, ctx: &egui::Context) {
+        let dev_count = self.current_devices().len();
+        let lang = self.lang;
+        let palette = self.palette;
+
+        egui::SidePanel::left("activity_rail")
+            .exact_width(48.0)
+            .resizable(false)
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.bg_toolbar)
+                    .inner_margin(egui::Margin::symmetric(3, 8)),
+            )
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    let items: [(SidebarTab, Icon, Option<usize>, &str); 6] = [
+                        (
+                            SidebarTab::Devices,
+                            Icon::Usb,
+                            Some(dev_count),
+                            lang.tr("Подключённые платы (COM / UF2)", "Connected Boards (COM / UF2)"),
+                        ),
+                        (
+                            SidebarTab::Files,
+                            Icon::Folder,
+                            None,
+                            lang.tr("Файлы проекта", "Project Files"),
+                        ),
+                        (
+                            SidebarTab::Libraries,
+                            Icon::Package,
+                            None,
+                            lang.tr("Менеджер библиотек (C++ и Rust)", "Library Manager (C++ & Rust)"),
+                        ),
+                        (
+                            SidebarTab::Toolchains,
+                            Icon::Wrench,
+                            None,
+                            lang.tr("Тулчейны и таргеты", "Toolchains & Targets"),
+                        ),
+                        (
+                            SidebarTab::Extensions,
+                            Icon::Puzzle,
+                            None,
+                            lang.tr("Плагины и расширения", "Plugins & Extensions"),
+                        ),
+                        (
+                            SidebarTab::RemoteDebug,
+                            Icon::Server,
+                            None,
+                            lang.tr("Raspberry Pi SSH и SWD Debug", "Raspberry Pi SSH & SWD Debug"),
+                        ),
+                    ];
+
+                    for (tab, icon, badge, tip) in items {
+                        let is_active = self.sidebar_open && self.sidebar_tab == tab;
+                        if rail_button(ui, icon, is_active, badge, &palette, tip).clicked() {
+                            if is_active {
+                                self.sidebar_open = false;
+                            } else {
+                                self.sidebar_tab = tab;
+                                self.sidebar_open = true;
+                            }
+                        }
+                        ui.add_space(4.0);
+                    }
+
+                    // Bottom rail controls
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                        if rail_button(
+                            ui,
+                            Icon::Settings,
+                            self.settings_dialog.open,
+                            None,
+                            &palette,
+                            lang.tr("Настройки (Ctrl+,)", "Settings (Ctrl+,)"),
+                        )
+                        .clicked()
+                        {
+                            self.settings_dialog.open = !self.settings_dialog.open;
+                        }
+                        ui.add_space(4.0);
+                        if rail_button(
+                            ui,
+                            Icon::Terminal,
+                            self.bottom_open && self.bottom_tab == BottomTab::Terminal,
+                            None,
+                            &palette,
+                            lang.tr("Терминал и AI CLI", "Embedded Terminal & AI CLI"),
+                        )
+                        .clicked()
+                        {
+                            if self.bottom_open && self.bottom_tab == BottomTab::Terminal {
+                                self.bottom_open = false;
+                            } else {
+                                self.bottom_open = true;
+                                self.bottom_tab = BottomTab::Terminal;
+                            }
+                        }
+                    });
+                });
+            });
+    }
+
+    fn ui_sidebar_drawer(&mut self, ctx: &egui::Context) {
+        if !self.sidebar_open {
+            return;
+        }
+        let devices = self.current_devices();
+        let lang = self.lang;
+
+        egui::SidePanel::left("sidebar_drawer")
+            .resizable(true)
+            .default_width(275.0)
+            .min_width(205.0)
+            .show(ctx, |ui| {
+                let heading = match self.sidebar_tab {
+                    SidebarTab::Devices => lang.tr("УСТРОЙСТВА", "DEVICES"),
+                    SidebarTab::Files => lang.tr("ФАЙЛЫ ПРОЕКТА", "EXPLORER"),
+                    SidebarTab::Libraries => lang.tr("БИБЛИОТЕКИ", "LIBRARIES"),
+                    SidebarTab::Toolchains => lang.tr("ТУЛЧЕЙНЫ", "TOOLCHAINS"),
+                    SidebarTab::Extensions => lang.tr("ПЛАГИНЫ", "EXTENSIONS"),
+                    SidebarTab::RemoteDebug => "RASPBERRY PI / DEBUG",
+                };
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(heading)
+                            .strong()
+                            .size(11.5)
+                            .color(self.palette.text_muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icon_button_sized(
+                            ui,
+                            Icon::Close,
+                            22.0,
+                            &self.palette,
+                            false,
+                            true,
+                            None,
+                            lang.tr("Свернуть панель", "Collapse sidebar"),
+                        )
+                        .clicked()
+                        {
+                            self.sidebar_open = false;
+                        }
+                    });
+                });
+                ui.separator();
+
+                match self.sidebar_tab {
+                    SidebarTab::Devices => self.ui_devices_panel(ui, &devices),
+                    SidebarTab::Files => self.ui_files_panel(ui),
+                    SidebarTab::Libraries => self.ui_libraries_panel(ui),
+                    SidebarTab::Toolchains => self.ui_toolchains_panel(ui),
+                    SidebarTab::Extensions => self.ui_extensions_quick_panel(ctx, ui),
+                    SidebarTab::RemoteDebug => self.ui_remote_debug_panel(ui),
+                }
+            });
+    }
+
+    fn ui_devices_panel(&mut self, ui: &mut Ui, devices: &[DetectedDevice]) {
+        let lang = self.lang;
+        let palette = self.palette;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(lang.tr("Авто-скан (2с)", "Auto-scan (2s)")).small().weak());
+            if icon_button_sized(
+                ui,
+                Icon::Refresh,
+                24.0,
+                &palette,
+                false,
+                true,
+                None,
+                lang.tr("Сканировать сейчас", "Scan now"),
+            )
+            .clicked()
+            {
+                self.refresh_devices_now();
+            }
+        });
+        ui.add_space(4.0);
+
+        ScrollArea::vertical().show(ui, |ui| {
+            if devices.is_empty() {
+                ui.label(
+                    RichText::new(lang.tr(
+                        "Подключите Arduino по USB или Raspberry Pi Pico с зажатой кнопкой BOOTSEL.",
+                        "Connect Arduino via USB or Raspberry Pi Pico holding BOOTSEL.",
+                    ))
+                    .small()
+                    .weak(),
+                );
+                return;
+            }
+            for (idx, dev) in devices.iter().enumerate() {
+                let selected = self.selected_device_idx == Some(idx);
+                egui::Frame::NONE
+                    .fill(palette.bg_card)
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if selected { palette.accent } else { palette.border },
+                    ))
+                    .corner_radius(6.0)
+                    .inner_margin(8.0)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let color = match dev.confidence {
+                                DeviceConfidence::Exact => Color32::from_rgb(95, 215, 130),
+                                DeviceConfidence::UsbBridgeClone => Color32::from_rgb(240, 190, 90),
+                                DeviceConfidence::UnknownSerial => palette.text_muted,
+                            };
+                            ui.label(RichText::new("●").color(color));
+                            ui.label(RichText::new(dev.connection.display_label()).strong());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if let DeviceConnection::SerialPort(port) = &dev.connection {
+                                    if icon_button_sized(
+                                        ui,
+                                        Icon::Console,
+                                        24.0,
+                                        &palette,
+                                        false,
+                                        true,
+                                        Some(palette.accent),
+                                        lang.tr("Открыть Serial Monitor", "Open Serial Monitor"),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.select_device(idx, dev);
+                                        self.bottom_open = true;
+                                        self.bottom_tab = BottomTab::SerialMonitor;
+                                        let _ = self.serial.connect(port, self.serial_baud);
+                                    }
+                                }
+                                if icon_button_sized(
+                                    ui,
+                                    Icon::Check,
+                                    24.0,
+                                    &palette,
+                                    selected,
+                                    true,
+                                    None,
+                                    lang.tr("Выбрать устройство", "Select device"),
+                                )
+                                .clicked()
+                                {
+                                    self.select_device(idx, dev);
+                                }
+                            });
+                        });
+                        ui.label(RichText::new(&dev.display_name).size(12.5));
+                        if let Some(vp) = dev.vid_pid_hex() {
+                            ui.label(RichText::new(format!("VID:PID {}", vp)).small().weak());
+                        }
+                    });
+                ui.add_space(5.0);
+            }
+        });
+    }
+
+    fn ui_files_panel(&mut self, ui: &mut Ui) {
+        let lang = self.lang;
+        let palette = self.palette;
+        if let Some(root) = self.project_root.clone() {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(
+                        root.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| root.display().to_string()),
+                    )
+                    .strong(),
+                );
+                if icon_button_sized(
+                    ui,
+                    Icon::Refresh,
+                    24.0,
+                    &palette,
+                    false,
+                    true,
+                    None,
+                    lang.tr("Обновить файлы", "Refresh files"),
+                )
+                .clicked()
+                {
+                    self.reload_project_files();
+                }
+            });
+            ui.separator();
+            let files = self.project_files.clone();
+            ScrollArea::vertical().show(ui, |ui| {
+                for file in &files {
+                    let rel = file.strip_prefix(&root).unwrap_or(file).display().to_string();
+                    if ui.selectable_label(false, rel).clicked() {
+                        self.open_file_in_tab(file);
+                    }
+                }
+            });
+        } else {
+            ui.horizontal(|ui| {
+                if icon_button(
+                    ui,
+                    Icon::Folder,
+                    &palette,
+                    false,
+                    true,
+                    Some(palette.accent),
+                    lang.tr("Открыть папку проекта", "Open project folder"),
+                )
+                .clicked()
+                {
+                    self.open_folder_dialog();
+                }
+                ui.label(RichText::new(lang.tr("Откройте папку или шаблон", "Open folder or template")).small().weak());
+            });
+            ui.separator();
+            for tpl in builtin_templates() {
+                if ui.selectable_label(false, tpl.name).clicked() {
+                    self.load_template_in_editor(tpl.id, false);
+                }
+            }
+        }
+    }
+
+    fn ui_libraries_panel(&mut self, ui: &mut Ui) {
+        let lang = self.lang;
+        let palette = self.palette;
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.lib_tab, LibManagerTab::CppArduino, "C++");
+            ui.selectable_value(&mut self.lib_tab, LibManagerTab::RustCrates, "Rust");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icon_button_sized(
+                    ui,
+                    Icon::List,
+                    24.0,
+                    &palette,
+                    false,
+                    !self.lib_loading,
+                    None,
+                    lang.tr("Показать установленные", "List installed"),
+                )
+                .clicked()
+                {
+                    self.start_library_search(true);
+                }
+            });
+        });
+
+        ui.horizontal(|ui| {
+            let resp = ui.add(
+                TextEdit::singleline(&mut self.lib_query)
+                    .desired_width((ui.available_width() - 36.0).max(120.0))
+                    .hint_text(match self.lib_tab {
+                        LibManagerTab::CppArduino => "Servo, Wire, NeoPixel...",
+                        LibManagerTab::RustCrates => "embedded-hal, embassy-rp...",
+                    }),
+            );
+            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if (icon_button_sized(
+                ui,
+                Icon::Search,
+                26.0,
+                &palette,
+                false,
+                !self.lib_loading,
+                Some(palette.accent),
+                lang.tr("Искать библиотеки", "Search libraries"),
+            )
+            .clicked()
+                || enter)
+                && !self.lib_loading
+            {
+                self.start_library_search(false);
+            }
+        });
+        if self.lib_loading {
+            ui.spinner();
+        }
+        ui.separator();
+
+        let results = self.lib_results.clone();
+        ScrollArea::vertical().show(ui, |ui| {
+            for item in &results {
+                egui::Frame::NONE
+                    .fill(palette.bg_card)
+                    .stroke(Stroke::new(1.0_f32, palette.border))
+                    .corner_radius(5.0)
+                    .inner_margin(6.0)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&item.name).strong());
+                            ui.label(RichText::new(&item.version).small().weak());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let busy = self.build_rx.is_some();
+                                if item.installed {
+                                    if icon_button_sized(
+                                        ui,
+                                        Icon::Trash,
+                                        24.0,
+                                        &palette,
+                                        false,
+                                        !busy,
+                                        Some(Color32::from_rgb(240, 110, 110)),
+                                        lang.tr("Удалить", "Remove"),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.install_or_remove_package(item, true);
+                                    }
+                                } else if icon_button_sized(
+                                    ui,
+                                    Icon::Download,
+                                    24.0,
+                                    &palette,
+                                    false,
+                                    !busy,
+                                    Some(palette.accent),
+                                    lang.tr("Установить", "Install"),
+                                )
+                                .clicked()
+                                {
+                                    self.install_or_remove_package(item, false);
+                                }
+                            });
+                        });
+                        if !item.description.is_empty() {
+                            ui.label(RichText::new(&item.description).small().weak());
+                        }
+                    });
+                ui.add_space(4.0);
+            }
+        });
+    }
+
     fn ui_toolchains_panel(&mut self, ui: &mut Ui) {
         let lang = self.lang;
-        if ui
-            .small_button(lang.tr("🔄 Перепроверить", "🔄 Re-scan"))
-            .clicked()
+        let palette = self.palette;
+        let busy = self.build_rx.is_some();
+        if icon_button_sized(
+            ui,
+            Icon::Refresh,
+            24.0,
+            &palette,
+            false,
+            true,
+            None,
+            lang.tr("Перепроверить тулчейны", "Re-scan toolchains"),
+        )
+        .clicked()
         {
             self.toolchains = ToolchainScanner::scan();
         }
         ui.separator();
 
-        let busy = self.build_rx.is_some();
         ScrollArea::vertical().show(ui, |ui| {
             for tool in &self.toolchains.tools {
                 ui.horizontal(|ui| {
-                    if tool.is_available() {
-                        ui.label(RichText::new("●").color(Color32::from_rgb(90, 210, 120)));
-                    } else {
-                        ui.label(RichText::new("○").color(Color32::from_rgb(220, 110, 100)));
-                    }
+                    ui.label(RichText::new(if tool.is_available() { "●" } else { "○" }).color(
+                        if tool.is_available() {
+                            Color32::from_rgb(95, 215, 130)
+                        } else {
+                            Color32::from_rgb(225, 110, 105)
+                        },
+                    ));
                     ui.label(RichText::new(tool.kind.executable_name()).strong());
-
                     if !tool.is_available() {
-                        let install_action = match tool.kind {
+                        let act = match tool.kind {
                             ToolKind::ProbeRs => Some(ToolchainInstallAction::CargoCrate("probe-rs-tools")),
                             ToolKind::Elf2Uf2 => Some(ToolchainInstallAction::CargoCrate("elf2uf2-rs")),
                             ToolKind::Ravedude => Some(ToolchainInstallAction::CargoCrate("ravedude")),
@@ -1711,474 +1887,385 @@ impl FerroApp {
                             ToolKind::RustAnalyzer => Some(ToolchainInstallAction::RustComponent("rust-analyzer")),
                             _ => None,
                         };
-                        if let Some(act) = install_action {
-                            if ui
-                                .add_enabled(!busy, egui::Button::new("⬇").small())
-                                .on_hover_text(lang.tr("Установить в 1 клик", "1-click install"))
+                        if let Some(a) = act {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if icon_button_sized(
+                                    ui,
+                                    Icon::Download,
+                                    22.0,
+                                    &palette,
+                                    false,
+                                    !busy,
+                                    Some(palette.accent),
+                                    tool.kind.install_hint(),
+                                )
                                 .clicked()
-                            {
-                                self.bottom_tab = BottomTab::BuildLog;
-                                self.build_rx =
-                                    Some(spawn_toolchain_install(self.toolchains.clone(), act));
-                            }
+                                {
+                                    self.bottom_open = true;
+                                    self.bottom_tab = BottomTab::BuildLog;
+                                    self.build_rx =
+                                        Some(spawn_toolchain_install(self.toolchains.clone(), a));
+                                }
+                            });
                         }
                     }
                 });
-                if let Some(ver) = &tool.version {
-                    ui.label(RichText::new(ver).small().weak());
-                } else {
-                    ui.label(RichText::new(tool.kind.install_hint()).small().weak());
+                if let Some(v) = &tool.version {
+                    ui.label(RichText::new(v).small().weak());
                 }
-                ui.add_space(3.0);
             }
 
             ui.separator();
-            ui.label(RichText::new(lang.tr("Быстрая установка Rust targets:", "1-Click Rust Targets:")).strong());
+            ui.label(RichText::new("Rust Targets").small().strong().color(palette.text_muted));
             for (target, label) in [
-                ("thumbv6m-none-eabi", "RP2040 / Pico / SAMD21"),
+                ("thumbv6m-none-eabi", "RP2040 / Pico"),
                 ("thumbv8m.main-none-eabihf", "RP2350 / Pico 2"),
-                ("thumbv7em-none-eabihf", "STM32F4 / Uno R4 / nRF52"),
-                ("riscv32imc-unknown-none-elf", "ESP32-C3 (RISC-V)"),
-                ("aarch64-unknown-linux-gnu", "Raspberry Pi 3/4/5 Linux"),
+                ("thumbv7em-none-eabihf", "STM32 / Uno R4"),
+                ("riscv32imc-unknown-none-elf", "ESP32-C3"),
+                ("aarch64-unknown-linux-gnu", "RPi ARM64 Linux"),
             ] {
-                let installed = self.toolchains.has_rust_target(target);
+                let has = self.toolchains.has_rust_target(target);
                 ui.horizontal(|ui| {
-                    ui.label(if installed { "✓" } else { "○" });
+                    ui.label(if has { "✓" } else { "○" });
                     ui.label(RichText::new(label).small());
-                    if !installed
-                        && ui
-                            .add_enabled(!busy, egui::Button::new("+").small())
-                            .on_hover_text(format!("rustup target add {}", target))
+                    if !has {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icon_button_sized(
+                                ui,
+                                Icon::Download,
+                                22.0,
+                                &palette,
+                                false,
+                                !busy,
+                                Some(palette.accent),
+                                &format!("rustup target add {}", target),
+                            )
                             .clicked()
-                    {
-                        self.bottom_tab = BottomTab::BuildLog;
-                        self.build_rx = Some(spawn_toolchain_install(
-                            self.toolchains.clone(),
-                            ToolchainInstallAction::RustTarget(target),
-                        ));
+                            {
+                                self.bottom_open = true;
+                                self.bottom_tab = BottomTab::BuildLog;
+                                self.build_rx = Some(spawn_toolchain_install(
+                                    self.toolchains.clone(),
+                                    ToolchainInstallAction::RustTarget(target),
+                                ));
+                            }
+                        });
                     }
                 });
             }
 
             ui.separator();
-            ui.label(RichText::new(lang.tr("Ядра плат Arduino C++:", "Arduino C++ Cores:")).strong());
+            ui.label(RichText::new("Arduino C++ Cores").small().strong().color(palette.text_muted));
             for (core_id, label, url) in [
-                ("arduino:avr", "Arduino AVR (Uno/Nano/Mega)", None),
+                ("arduino:avr", "Arduino AVR", None),
                 (
                     "rp2040:rp2040",
-                    "Raspberry Pi Pico / Pico 2",
+                    "Raspberry Pi Pico",
                     Some("https://github.com/earlephilhower/arduino-pico/releases/download/global/package_rp2040_index.json"),
                 ),
                 (
                     "esp32:esp32",
-                    "ESP32 / S3 / C3",
+                    "ESP32",
                     Some("https://espressif.github.io/arduino-esp32/package_esp32_index.json"),
                 ),
             ] {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(label).small());
-                    if ui
-                        .add_enabled(!busy, egui::Button::new("⬇").small())
-                        .on_hover_text(format!("arduino-cli core install {}", core_id))
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icon_button_sized(
+                            ui,
+                            Icon::Download,
+                            22.0,
+                            &palette,
+                            false,
+                            !busy,
+                            Some(palette.accent),
+                            &format!("arduino-cli core install {}", core_id),
+                        )
                         .clicked()
-                    {
-                        self.bottom_tab = BottomTab::BuildLog;
-                        self.build_rx = Some(spawn_toolchain_install(
-                            self.toolchains.clone(),
-                            ToolchainInstallAction::ArduinoCore {
-                                core_id,
-                                extra_url: url,
-                            },
-                        ));
-                    }
+                        {
+                            self.bottom_open = true;
+                            self.bottom_tab = BottomTab::BuildLog;
+                            self.build_rx = Some(spawn_toolchain_install(
+                                self.toolchains.clone(),
+                                ToolchainInstallAction::ArduinoCore {
+                                    core_id,
+                                    extra_url: url,
+                                },
+                            ));
+                        }
+                    });
                 });
             }
         });
     }
 
-    fn ui_extensions_panel(&mut self, ctx: &egui::Context, ui: &mut Ui) {
+    fn ui_extensions_quick_panel(&mut self, ctx: &egui::Context, ui: &mut Ui) {
         let lang = self.lang;
-
-        // Theme & Settings Section
-        ui.label(RichText::new(lang.tr("🎨 Темы и Настройки", "🎨 Themes & Settings")).strong());
-        let themes = self.extensions.themes.clone();
-        let active_name = themes
-            .iter()
-            .find(|t| t.id == self.settings.active_theme_id)
-            .map(|t| t.name.clone())
-            .unwrap_or_else(|| self.settings.active_theme_id.clone());
-
-        let mut picked_theme: Option<String> = None;
-        egui::ComboBox::from_id_salt("theme_selector")
-            .width(220.0)
-            .selected_text(active_name)
-            .show_ui(ui, |ui| {
-                for theme in &themes {
-                    if ui
-                        .selectable_label(self.settings.active_theme_id == theme.id, &theme.name)
-                        .clicked()
-                    {
-                        picked_theme = Some(theme.id.clone());
-                    }
-                }
-            });
-        if let Some(tid) = picked_theme {
-            self.apply_theme(ctx, &tid);
-        }
-
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .small_button(lang.tr("➕ Импорт темы (.json)", "➕ Import Theme (.json)"))
-                .clicked()
+        let palette = self.palette;
+        ui.horizontal(|ui| {
+            if icon_button_sized(
+                ui,
+                Icon::Settings,
+                26.0,
+                &palette,
+                false,
+                true,
+                Some(palette.accent),
+                lang.tr("Управление плагинами и темами в Настройках", "Manage plugins & themes in Settings"),
+            )
+            .clicked()
             {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("FerroIDE Theme JSON", &["json"])
-                    .pick_file()
-                {
-                    let dest = AppSettings::user_themes_dir().join(
-                        path.file_name()
-                            .unwrap_or_else(|| std::ffi::OsStr::new("custom-theme.json")),
-                    );
-                    if std::fs::copy(&path, &dest).is_ok() {
-                        self.reload_extensions(ctx);
-                    }
-                }
+                self.settings_dialog.page = SettingsPage::Plugins;
+                self.settings_dialog.open = true;
             }
-            if ui
-                .small_button(lang.tr("🔄 Перезагрузить", "🔄 Reload"))
-                .clicked()
+            if icon_button_sized(
+                ui,
+                Icon::Refresh,
+                26.0,
+                &palette,
+                false,
+                true,
+                None,
+                lang.tr("Перезагрузить плагины", "Reload plugins"),
+            )
+            .clicked()
             {
                 self.reload_extensions(ctx);
             }
         });
-
-        if ui
-            .checkbox(
-                &mut self.settings.auto_reconnect_serial,
-                lang.tr("Авто-возврат Serial после прошивки", "Auto-reconnect Serial after flash"),
-            )
-            .changed()
-        {
-            let _ = self.settings.save();
-        }
-        if ui
-            .checkbox(
-                &mut self.settings.lsp_enabled,
-                lang.tr("Включить LSP (rust-analyzer / clangd)", "Enable LSP (rust-analyzer / clangd)"),
-            )
-            .changed()
-        {
-            let _ = self.settings.save();
-            if !self.settings.lsp_enabled {
-                self.lsp_client = None;
-                self.lsp_status = "LSP: off".into();
-            }
-        }
-
         ui.separator();
-        ui.label(
-            RichText::new(lang.tr(
-                "🧩 Плагины (VS Code-style)",
-                "🧩 Plugins (VS Code-style)",
-            ))
-            .strong(),
-        );
 
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .small_button(lang.tr("📦 Установить .json", "📦 Install .json"))
-                .clicked()
-            {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("FerroIDE Plugin Manifest", &["json"])
-                    .pick_file()
-                {
-                    match ExtensionRegistry::install_plugin_file(&path) {
-                        Ok(m) => {
-                            self.reload_extensions(ctx);
-                            self.status_message = format!("Installed plugin: {}", m.name);
-                        }
-                        Err(e) => self.status_message = e,
-                    }
-                }
-            }
-        });
-
-        ui.horizontal(|ui| {
-            ui.add(
-                TextEdit::singleline(&mut self.new_plugin_id)
-                    .desired_width(135.0)
-                    .hint_text("my-plugin"),
-            );
-            if ui
-                .small_button(lang.tr("✨ Создать свой", "✨ Scaffold"))
-                .on_hover_text(lang.tr(
-                    "Создать заготовку плагина ferro-plugin.json и открыть её в редакторе",
-                    "Create a sample ferro-plugin.json and open it in the editor",
-                ))
-                .clicked()
-            {
-                let id = self.new_plugin_id.trim().to_string();
-                if !id.is_empty() {
-                    match ExtensionRegistry::scaffold_sample_plugin(&id) {
-                        Ok(path) => {
-                            self.reload_extensions(ctx);
-                            self.open_file_in_tab(&path);
-                        }
-                        Err(e) => self.status_message = e,
-                    }
-                }
-            }
-        });
-
-        ui.label(
-            RichText::new(format!(
-                "{}: {}",
-                lang.tr("Папка плагинов", "Plugins dir"),
-                AppSettings::user_plugins_dir().display()
-            ))
-            .small()
-            .weak(),
-        );
-        ui.add_space(4.0);
-
-        let mut toggle_action: Option<(String, bool)> = None;
-        let mut open_manifest: Option<PathBuf> = None;
+        let cmds = self.extensions.enabled_commands();
+        let snips = self.extensions.enabled_snippets();
+        let mut cmd_to_run = None;
+        let mut snip_to_insert = None;
 
         ScrollArea::vertical().show(ui, |ui| {
-            for plugin in &self.extensions.plugins {
-                let m = &plugin.manifest;
-                egui::Frame::NONE
-                    .fill(self.palette.bg_card)
-                    .stroke(egui::Stroke::new(1.0_f32, self.palette.border))
-                    .corner_radius(5.0)
-                    .inner_margin(7.0)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let mut enabled = plugin.enabled;
-                            if ui.checkbox(&mut enabled, "").changed() {
-                                toggle_action = Some((m.id.clone(), enabled));
-                            }
-                            ui.label(RichText::new(&m.name).strong());
-                            ui.label(RichText::new(format!("v{}", m.version)).small().weak());
-                        });
-                        ui.label(RichText::new(&m.description).small().weak());
-
-                        let c = &m.contributes;
-                        let summary = format!(
-                            "themes:{} boards:{} cmds:{} snippets:{}",
-                            c.themes.len(),
-                            c.boards.len(),
-                            c.commands.len(),
-                            c.snippets.len()
-                        );
-                        ui.label(RichText::new(summary).small().color(self.palette.accent));
-
-                        if let Some(src) = &plugin.source_path {
-                            if ui.small_button(lang.tr("Редактировать JSON", "Edit JSON")).clicked()
-                            {
-                                open_manifest = Some(src.clone());
-                            }
-                        }
-                    });
-                ui.add_space(4.0);
+            ui.label(RichText::new(lang.tr("Команды плагинов", "Plugin Commands")).small().strong().color(palette.text_muted));
+            for (_, cmd) in &cmds {
+                if ui.selectable_label(false, &cmd.title).clicked() {
+                    cmd_to_run = Some(cmd.clone());
+                }
+            }
+            ui.separator();
+            ui.label(RichText::new(lang.tr("Сниппеты", "Snippets")).small().strong().color(palette.text_muted));
+            for (_, sn) in &snips {
+                if ui.selectable_label(false, &sn.title).clicked() {
+                    snip_to_insert = Some(sn.body.clone());
+                }
             }
         });
 
-        if let Some((pid, en)) = toggle_action {
-            self.settings.set_plugin_enabled(&pid, en);
-            let _ = self.settings.save();
-            self.reload_extensions(ctx);
+        if let Some(c) = cmd_to_run {
+            self.run_plugin_command(&c);
         }
-        if let Some(p) = open_manifest {
-            self.open_file_in_tab(&p);
+        if let Some(body) = snip_to_insert {
+            self.insert_snippet(&body);
         }
     }
 
     fn ui_remote_debug_panel(&mut self, ui: &mut Ui) {
         let lang = self.lang;
+        let palette = self.palette;
         let busy = self.build_rx.is_some();
 
-        ScrollArea::vertical().show(ui, |ui| {
-            ui.label(
-                RichText::new(lang.tr(
-                    "🍓 Raspberry Pi Linux SBC (SSH / SCP)",
-                    "🍓 Raspberry Pi Linux SBC (SSH / SCP)",
-                ))
-                .strong(),
-            );
-
-            if self.settings.ssh_profiles.is_empty() {
-                self.settings.ssh_profiles.push(Default::default());
-            }
-            let idx = self
-                .settings
-                .active_ssh_profile
-                .min(self.settings.ssh_profiles.len() - 1);
-            let mut changed = false;
-
-            {
-                let prof = &mut self.settings.ssh_profiles[idx];
-                ui.label(RichText::new("Host / IP:").small());
-                changed |= ui.text_edit_singleline(&mut prof.host).changed();
-                ui.label(RichText::new("User:").small());
-                changed |= ui.text_edit_singleline(&mut prof.username).changed();
-                ui.label(RichText::new(lang.tr("Удалённая папка:", "Remote dir:")).small());
-                changed |= ui.text_edit_singleline(&mut prof.remote_dir).changed();
-                let mut key_str = prof.identity_file.clone().unwrap_or_default();
-                ui.label(RichText::new("SSH Key (optional):").small());
-                if ui.text_edit_singleline(&mut key_str).changed() {
-                    prof.identity_file = if key_str.trim().is_empty() {
-                        None
-                    } else {
-                        Some(key_str)
-                    };
-                    changed = true;
-                }
-                changed |= ui
-                    .checkbox(
-                        &mut prof.run_after_upload,
-                        lang.tr("Собрать и запустить на RPi", "Build & run on RPi"),
-                    )
-                    .changed();
-            }
-            if changed {
-                let _ = self.settings.save();
-            }
-
-            if ui
-                .add_enabled(
-                    !busy,
-                    egui::Button::new(lang.tr("🚀 Деплой на Raspberry Pi", "🚀 Deploy to Raspberry Pi")),
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Raspberry Pi SSH").strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icon_button_sized(
+                    ui,
+                    Icon::Settings,
+                    24.0,
+                    &palette,
+                    false,
+                    true,
+                    None,
+                    lang.tr("Настроить профиль SSH", "Configure SSH profile"),
                 )
                 .clicked()
-            {
-                if let Some(root) = self.project_root.clone() {
-                    let prof = self.settings.ssh_profiles[idx].clone();
-                    let code_lang = self.active_language();
-                    self.bottom_tab = BottomTab::BuildLog;
-                    self.build_rx = Some(spawn_rpi_ssh_deploy(prof, root, code_lang));
-                } else {
-                    self.status_message = lang
-                        .tr(
-                            "Откройте папку проекта перед SSH-деплоем.",
-                            "Open a project folder before SSH deploy.",
-                        )
-                        .to_string();
-                }
-            }
-
-            ui.separator();
-            ui.label(
-                RichText::new(lang.tr(
-                    "🪲 SWD Отладчик / probe-rs RTT",
-                    "🪲 SWD Debug / probe-rs RTT",
-                ))
-                .strong(),
-            );
-            ui.horizontal(|ui| {
-                ui.label("Chip:");
-                ui.add(TextEdit::singleline(&mut self.probe_chip).desired_width(120.0));
-            });
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(!busy, egui::Button::new("⚡ Flash + RTT"))
-                    .clicked()
                 {
-                    let root = self
-                        .project_root
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from("."));
-                    self.bottom_tab = BottomTab::BuildLog;
-                    self.build_rx = Some(spawn_probe_rs_rtt(
-                        self.toolchains.clone(),
-                        root,
-                        self.probe_chip.clone(),
-                        false,
-                    ));
+                    self.settings_dialog.page = SettingsPage::RemoteSsh;
+                    self.settings_dialog.open = true;
                 }
-                if ui
-                    .add_enabled(!busy, egui::Button::new("📡 Attach RTT"))
-                    .clicked()
+                if icon_button_sized(
+                    ui,
+                    Icon::Play,
+                    24.0,
+                    &palette,
+                    false,
+                    !busy,
+                    Some(Color32::from_rgb(95, 220, 130)),
+                    lang.tr("Деплой и запуск на Raspberry Pi по SSH", "Deploy & run on Raspberry Pi via SSH"),
+                )
+                .clicked()
                 {
-                    let root = self
-                        .project_root
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from("."));
-                    self.bottom_tab = BottomTab::BuildLog;
-                    self.build_rx = Some(spawn_probe_rs_rtt(
-                        self.toolchains.clone(),
-                        root,
-                        self.probe_chip.clone(),
-                        true,
-                    ));
+                    if let (Some(root), Some(prof)) = (
+                        self.project_root.clone(),
+                        self.settings.ssh_profiles.first().cloned(),
+                    ) {
+                        self.bottom_open = true;
+                        self.bottom_tab = BottomTab::BuildLog;
+                        self.build_rx = Some(spawn_rpi_ssh_deploy(prof, root, self.active_language()));
+                    }
                 }
             });
         });
+
+        if let Some(prof) = self.settings.ssh_profiles.first() {
+            ui.label(
+                RichText::new(format!("{}@{}:{}", prof.username, prof.host, prof.remote_dir))
+                    .small()
+                    .weak(),
+            );
+        }
+
+        ui.separator();
+        ui.label(RichText::new("SWD / probe-rs RTT").strong());
+        ui.horizontal(|ui| {
+            ui.add(TextEdit::singleline(&mut self.probe_chip).desired_width(115.0));
+            if icon_button_sized(
+                ui,
+                Icon::Bolt,
+                26.0,
+                &palette,
+                false,
+                !busy,
+                Some(palette.accent),
+                lang.tr("Прошить и подключить RTT", "Flash + RTT"),
+            )
+            .clicked()
+            {
+                let root = self.project_root.clone().unwrap_or_else(|| PathBuf::from("."));
+                self.bottom_open = true;
+                self.bottom_tab = BottomTab::BuildLog;
+                self.build_rx = Some(spawn_probe_rs_rtt(
+                    self.toolchains.clone(),
+                    root,
+                    self.probe_chip.clone(),
+                    false,
+                ));
+            }
+            if icon_button_sized(
+                ui,
+                Icon::Play,
+                26.0,
+                &palette,
+                false,
+                !busy,
+                None,
+                lang.tr("Подключиться к RTT", "Attach RTT"),
+            )
+            .clicked()
+            {
+                let root = self.project_root.clone().unwrap_or_else(|| PathBuf::from("."));
+                self.bottom_open = true;
+                self.bottom_tab = BottomTab::BuildLog;
+                self.build_rx = Some(spawn_probe_rs_rtt(
+                    self.toolchains.clone(),
+                    root,
+                    self.probe_chip.clone(),
+                    true,
+                ));
+            }
+        });
     }
 
-    fn ui_bottom_panel(&mut self, ctx: &egui::Context) {
+    fn ui_bottom_dock(&mut self, ctx: &egui::Context) {
+        if !self.bottom_open {
+            return;
+        }
         let lang = self.lang;
-        egui::TopBottomPanel::bottom("bottom_panel")
+        let palette = self.palette;
+
+        egui::TopBottomPanel::bottom("bottom_dock")
             .resizable(true)
-            .default_height(250.0)
-            .min_height(150.0)
+            .default_height(245.0)
+            .min_height(145.0)
             .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    let serial_label = if self.serial.is_connected() {
-                        "📟 Serial (ON)"
-                    } else {
-                        "📟 Serial"
-                    };
-                    ui.selectable_value(
-                        &mut self.bottom_tab,
-                        BottomTab::SerialMonitor,
-                        serial_label,
-                    );
-                    ui.selectable_value(
-                        &mut self.bottom_tab,
-                        BottomTab::SerialPlotter,
-                        lang.tr("📈 Плоттер", "📈 Plotter"),
-                    );
-                    ui.selectable_value(
-                        &mut self.bottom_tab,
-                        BottomTab::Problems,
-                        format!(
-                            "⚠ {} ({})",
-                            lang.tr("Проблемы", "Problems"),
-                            self.diagnostics.len()
+                // Icon-only bottom tab bar
+                ui.horizontal(|ui| {
+                    let tabs: [(BottomTab, Icon, &str); 7] = [
+                        (BottomTab::SerialMonitor, Icon::Console, "Serial Monitor"),
+                        (
+                            BottomTab::Terminal,
+                            Icon::Terminal,
+                            lang.tr("Терминал / AI CLI", "Terminal / AI CLI"),
                         ),
-                    );
-                    let build_label = match self.build_state {
-                        BuildState::Idle => lang.tr("🔨 Вывод", "🔨 Output"),
-                        BuildState::Running => lang.tr("🔨 Сборка... ⏳", "🔨 Running... ⏳"),
-                        BuildState::Succeeded => lang.tr("🔨 Вывод ✓", "🔨 Output ✓"),
-                        BuildState::Failed => lang.tr("🔨 Вывод ✗", "🔨 Output ✗"),
-                    };
-                    ui.selectable_value(&mut self.bottom_tab, BottomTab::BuildLog, build_label);
-                    ui.selectable_value(
-                        &mut self.bottom_tab,
-                        BottomTab::Pinout,
-                        lang.tr("📌 Распиновка", "📌 Pinout"),
-                    );
-                    ui.selectable_value(
-                        &mut self.bottom_tab,
-                        BottomTab::BoardsCatalog,
-                        format!(
-                            "📋 {} ({})",
-                            lang.tr("Платы", "Boards"),
-                            board_catalog().len() + self.extensions.enabled_custom_boards().len()
+                        (BottomTab::SerialPlotter, Icon::Wave, "Serial Plotter"),
+                        (
+                            BottomTab::Problems,
+                            Icon::Warning,
+                            lang.tr("Проблемы и ошибки", "Problems & Diagnostics"),
                         ),
-                    );
+                        (
+                            BottomTab::BuildLog,
+                            Icon::Bolt,
+                            lang.tr("Вывод сборки и прошивки", "Build & Flash Output"),
+                        ),
+                        (
+                            BottomTab::Pinout,
+                            Icon::Chip,
+                            lang.tr("Интерактивная распиновка", "Interactive Pinout"),
+                        ),
+                        (
+                            BottomTab::BoardsCatalog,
+                            Icon::List,
+                            lang.tr("Каталог плат", "Boards Catalog"),
+                        ),
+                    ];
+
+                    for (tab, icon, tip) in tabs {
+                        let active = self.bottom_tab == tab;
+                        let tint = if tab == BottomTab::SerialMonitor && self.serial.is_connected()
+                        {
+                            Some(Color32::from_rgb(95, 220, 135))
+                        } else if tab == BottomTab::Problems && !self.diagnostics.is_empty() {
+                            Some(Color32::from_rgb(245, 115, 110))
+                        } else {
+                            None
+                        };
+                        if icon_button_sized(ui, icon, 28.0, &palette, active, true, tint, tip)
+                            .clicked()
+                        {
+                            self.bottom_tab = tab;
+                        }
+                    }
+
+                    ui.separator();
+                    let active_title = match self.bottom_tab {
+                        BottomTab::SerialMonitor => "Serial Monitor",
+                        BottomTab::Terminal => lang.tr("Терминал / AI CLI", "Terminal / AI CLI"),
+                        BottomTab::SerialPlotter => "Serial Plotter",
+                        BottomTab::Problems => lang.tr("Проблемы", "Problems"),
+                        BottomTab::BuildLog => lang.tr("Вывод сборки", "Build Output"),
+                        BottomTab::Pinout => lang.tr("Распиновка", "Pinout"),
+                        BottomTab::BoardsCatalog => lang.tr("Каталог плат", "Boards"),
+                    };
+                    ui.label(RichText::new(active_title).small().strong().color(palette.text_muted));
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(&self.status_message).small().weak());
+                        if icon_button_sized(
+                            ui,
+                            Icon::Close,
+                            24.0,
+                            &palette,
+                            false,
+                            true,
+                            None,
+                            lang.tr("Свернуть нижнюю панель", "Hide bottom panel"),
+                        )
+                        .clicked()
+                        {
+                            self.bottom_open = false;
+                        }
                     });
                 });
                 ui.separator();
 
                 match self.bottom_tab {
                     BottomTab::SerialMonitor => self.ui_serial_monitor(ui),
+                    BottomTab::Terminal => self.ui_embedded_terminal(ctx, ui),
                     BottomTab::SerialPlotter => show_serial_plotter(
                         ui,
                         &mut self.plotter,
@@ -2196,19 +2283,144 @@ impl FerroApp {
             });
     }
 
+    fn ui_embedded_terminal(&mut self, ctx: &egui::Context, ui: &mut Ui) {
+        let lang = self.lang;
+        let palette = self.palette;
+
+        ui.horizontal(|ui| {
+            if icon_button_sized(
+                ui,
+                Icon::Refresh,
+                26.0,
+                &palette,
+                false,
+                true,
+                None,
+                lang.tr("Перезапустить терминал", "Restart terminal shell"),
+            )
+            .clicked()
+            {
+                let _ = self
+                    .terminal
+                    .start(self.project_root.as_deref(), self.settings.mcp_port);
+            }
+            if icon_button_sized(
+                ui,
+                Icon::Trash,
+                26.0,
+                &palette,
+                false,
+                true,
+                None,
+                lang.tr("Очистить терминал", "Clear terminal"),
+            )
+            .clicked()
+            {
+                self.terminal.clear();
+            }
+            if icon_button_sized(
+                ui,
+                Icon::Copy,
+                26.0,
+                &palette,
+                false,
+                true,
+                Some(palette.accent),
+                lang.tr(
+                    "Скопировать MCP JSON для подключения AI CLI (Claude / Cursor / Antigravity / Codex)",
+                    "Copy MCP JSON config for AI CLI (Claude / Cursor / Antigravity / Codex)",
+                ),
+            )
+            .clicked()
+            {
+                self.copy_mcp_config_to_clipboard(ctx);
+            }
+
+            ui.separator();
+            ui.label(
+                RichText::new(format!(
+                    "{} | FERRO_MCP_URL=http://127.0.0.1:{}/mcp",
+                    self.terminal.shell_name(),
+                    self.settings.mcp_port
+                ))
+                .small()
+                .weak(),
+            );
+        });
+
+        ui.add_space(4.0);
+        let log_h = (ui.available_height() - 34.0).max(50.0);
+        let lines = self.terminal.snapshot_lines();
+
+        ScrollArea::vertical()
+            .id_salt("term_scroll")
+            .max_height(log_h)
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                for line in &lines {
+                    let color = if line.starts_with("$ ") {
+                        palette.accent
+                    } else if line.starts_with("[err]") {
+                        Color32::from_rgb(245, 115, 110)
+                    } else if line.starts_with("[FerroIDE") {
+                        Color32::from_rgb(100, 215, 145)
+                    } else {
+                        palette.text_primary
+                    };
+                    ui.label(RichText::new(line).font(FontId::monospace(12.5)).color(color));
+                }
+            });
+
+        ui.horizontal(|ui| {
+            let resp = ui.add(
+                TextEdit::singleline(&mut self.terminal_input)
+                    .desired_width((ui.available_width() - 38.0).max(160.0))
+                    .hint_text(lang.tr(
+                        "Команда CLI (ferro scan, cargo check, claude, codex, gemini...)",
+                        "Run any CLI (ferro scan, cargo check, claude, codex, gemini...)",
+                    )),
+            );
+            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let send_click = icon_button_sized(
+                ui,
+                Icon::Send,
+                26.0,
+                &palette,
+                false,
+                true,
+                Some(palette.accent),
+                lang.tr("Выполнить команду (Enter)", "Execute command (Enter)"),
+            )
+            .clicked();
+
+            if (send_click || enter) && !self.terminal_input.trim().is_empty() {
+                let cmd = std::mem::take(&mut self.terminal_input);
+                if !self.terminal.is_running() {
+                    let _ = self
+                        .terminal
+                        .start(self.project_root.as_deref(), self.settings.mcp_port);
+                }
+                if let Err(e) = self.terminal.send_command(&cmd) {
+                    self.status_message = e;
+                }
+                resp.request_focus();
+            }
+        });
+    }
+
     fn ui_serial_monitor(&mut self, ui: &mut Ui) {
         let lang = self.lang;
+        let palette = self.palette;
+
         ui.horizontal_wrapped(|ui| {
-            ui.label(lang.tr("Порт:", "Port:"));
             ui.add(
                 TextEdit::singleline(&mut self.serial_port_override)
-                    .desired_width(92.0)
+                    .desired_width(88.0)
                     .hint_text("COM3"),
             );
-
-            ui.label(lang.tr("Бод:", "Baud:"));
             egui::ComboBox::from_id_salt("baud_combo")
-                .width(86.0)
+                .width(82.0)
                 .selected_text(self.serial_baud.to_string())
                 .show_ui(ui, |ui| {
                     for &rate in STANDARD_BAUD_RATES {
@@ -2217,47 +2429,75 @@ impl FerroApp {
                 });
 
             if self.serial.is_connected() {
-                if ui
-                    .button(
-                        RichText::new(lang.tr("■ Отключить", "■ Disconnect"))
-                            .color(Color32::from_rgb(245, 120, 120)),
-                    )
-                    .clicked()
+                if icon_button_sized(
+                    ui,
+                    Icon::Stop,
+                    26.0,
+                    &palette,
+                    false,
+                    true,
+                    Some(Color32::from_rgb(245, 115, 115)),
+                    lang.tr("Отключить Serial", "Disconnect Serial"),
+                )
+                .clicked()
                 {
                     self.serial.disconnect();
                 }
-                if ui.button("↺ DTR Reset").clicked() {
-                    if let Err(e) = self.serial.pulse_dtr_reset() {
+                if icon_button_sized(
+                    ui,
+                    Icon::Reset,
+                    26.0,
+                    &palette,
+                    false,
+                    true,
+                    None,
+                    "DTR Reset",
+                )
+                .clicked()
+                {
+                    let _ = self.serial.pulse_dtr_reset();
+                }
+            } else if icon_button_sized(
+                ui,
+                Icon::Play,
+                26.0,
+                &palette,
+                false,
+                true,
+                Some(Color32::from_rgb(100, 225, 140)),
+                lang.tr("Подключить Serial", "Connect Serial"),
+            )
+            .clicked()
+            {
+                let p = self.serial_port_override.trim().to_string();
+                if !p.is_empty() {
+                    if let Err(e) = self.serial.connect(&p, self.serial_baud) {
                         self.status_message = e.to_string();
                     }
                 }
-            } else if ui
-                .button(
-                    RichText::new(lang.tr("▶ Подключить", "▶ Connect"))
-                        .color(Color32::from_rgb(110, 225, 140)),
-                )
-                .clicked()
-            {
-                let port = self.serial_port_override.trim().to_string();
-                if port.is_empty() {
-                    self.status_message = lang
-                        .tr("Укажите COM-порт.", "Specify a COM port.")
-                        .to_string();
-                } else if let Err(e) = self.serial.connect(&port, self.serial_baud) {
-                    self.status_message = e.to_string();
-                }
             }
 
-            if ui.button(lang.tr("Очистить", "Clear")).clicked() {
+            if icon_button_sized(
+                ui,
+                Icon::Trash,
+                26.0,
+                &palette,
+                false,
+                true,
+                None,
+                lang.tr("Очистить Serial", "Clear Serial"),
+            )
+            .clicked()
+            {
                 self.serial.clear();
                 self.serial_ingested_count = 0;
             }
-            ui.checkbox(&mut self.serial_autoscroll, lang.tr("Автоскролл", "Auto-scroll"));
-            ui.checkbox(&mut self.serial_timestamps, lang.tr("Время", "Timestamps"));
 
+            ui.checkbox(&mut self.serial_autoscroll, lang.tr("Автоскролл", "Auto"));
+            ui.checkbox(&mut self.serial_timestamps, lang.tr("Время", "Time"));
             ui.label(
                 RichText::new(format!(
-                    "RX: {} B | TX: {} B",
+                    "RX {}B · TX {}B",
                     self.serial.rx_bytes(),
                     self.serial.tx_bytes()
                 ))
@@ -2267,21 +2507,20 @@ impl FerroApp {
         });
 
         ui.add_space(4.0);
-        let send_height = 28.0;
-        let log_height = (ui.available_height() - send_height - 8.0).max(50.0);
-
+        let log_h = (ui.available_height() - 34.0).max(50.0);
         let entries = self.serial.snapshot_logs();
+
         ScrollArea::vertical()
             .id_salt("serial_log_scroll")
-            .max_height(log_height)
+            .max_height(log_h)
             .stick_to_bottom(self.serial_autoscroll)
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 for entry in &entries {
                     let (prefix, color) = match entry.direction {
-                        SerialDirection::Rx => ("< ", self.palette.text_primary),
+                        SerialDirection::Rx => ("< ", palette.text_primary),
                         SerialDirection::Tx => ("> ", Color32::from_rgb(115, 220, 145)),
-                        SerialDirection::System => ("* ", self.palette.text_muted),
+                        SerialDirection::System => ("* ", palette.text_muted),
                         SerialDirection::Error => ("! ", Color32::from_rgb(245, 115, 115)),
                     };
                     let line = if self.serial_timestamps {
@@ -2296,58 +2535,58 @@ impl FerroApp {
         ui.horizontal(|ui| {
             let resp = ui.add(
                 TextEdit::singleline(&mut self.serial_input)
-                    .desired_width((ui.available_width() - 220.0).max(160.0))
-                    .hint_text(lang.tr("Отправить на устройство...", "Send to device...")),
+                    .desired_width((ui.available_width() - 155.0).max(150.0))
+                    .hint_text(lang.tr("Отправить в Serial...", "Send to Serial...")),
             );
             let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-
             egui::ComboBox::from_id_salt("line_ending_combo")
-                .width(105.0)
+                .width(96.0)
                 .selected_text(self.serial_ending.label())
                 .show_ui(ui, |ui| {
                     for &ending in LineEnding::all() {
                         ui.selectable_value(&mut self.serial_ending, ending, ending.label());
                     }
                 });
-
-            if (ui.button(lang.tr("Отправить", "Send")).clicked() || enter)
-                && !self.serial_input.is_empty()
-            {
+            let clicked = icon_button_sized(
+                ui,
+                Icon::Send,
+                26.0,
+                &palette,
+                false,
+                true,
+                Some(palette.accent),
+                lang.tr("Отправить (Enter)", "Send (Enter)"),
+            )
+            .clicked();
+            if (clicked || enter) && !self.serial_input.is_empty() {
                 let msg = std::mem::take(&mut self.serial_input);
-                if let Err(e) = self.serial.send_text(&msg, self.serial_ending) {
-                    self.status_message = e.to_string();
-                }
+                let _ = self.serial.send_text(&msg, self.serial_ending);
                 resp.request_focus();
             }
         });
     }
 
     fn ui_problems_panel(&mut self, ui: &mut Ui) {
-        let lang = self.lang;
         let diags = self.diagnostics.clone();
         if diags.is_empty() {
             ui.label(
-                RichText::new(lang.tr(
-                    "Ошибок и предупреждений нет. Запустите «Проверить» или включите LSP.",
-                    "No errors or warnings. Click Verify or enable LSP.",
-                ))
-                .weak(),
+                RichText::new(self.lang.tr("Ошибок нет.", "No problems detected.")).weak(),
             );
             return;
         }
         ScrollArea::vertical().show(ui, |ui| {
             for diag in &diags {
-                let (icon, color) = match diag.severity {
-                    DiagnosticSeverity::Error => ("✖", Color32::from_rgb(245, 110, 110)),
-                    DiagnosticSeverity::Warning => ("▲", Color32::from_rgb(240, 195, 95)),
-                    DiagnosticSeverity::Info => ("ℹ", Color32::from_rgb(110, 185, 245)),
+                let color = match diag.severity {
+                    DiagnosticSeverity::Error => Color32::from_rgb(245, 110, 110),
+                    DiagnosticSeverity::Warning => Color32::from_rgb(240, 195, 95),
+                    DiagnosticSeverity::Info => Color32::from_rgb(110, 185, 245),
                 };
-                let text = format!(
-                    "{} {}:{} — {}",
-                    icon, diag.file, diag.line, diag.message
-                );
                 if ui
-                    .selectable_label(false, RichText::new(text).color(color))
+                    .selectable_label(
+                        false,
+                        RichText::new(format!("{}:{} — {}", diag.file, diag.line, diag.message))
+                            .color(color),
+                    )
                     .clicked()
                 {
                     self.jump_to_diagnostic(diag);
@@ -2357,9 +2596,17 @@ impl FerroApp {
     }
 
     fn ui_build_log(&mut self, ui: &mut Ui) {
-        if ui
-            .small_button(self.lang.tr("Очистить лог", "Clear Log"))
-            .clicked()
+        if icon_button_sized(
+            ui,
+            Icon::Trash,
+            24.0,
+            &self.palette,
+            false,
+            true,
+            None,
+            self.lang.tr("Очистить лог", "Clear log"),
+        )
+        .clicked()
         {
             self.build_logs.clear();
         }
@@ -2386,20 +2633,13 @@ impl FerroApp {
     }
 
     fn ui_boards_catalog(&mut self, ui: &mut Ui) {
-        let lang = self.lang;
-        ui.horizontal(|ui| {
-            ui.label(lang.tr("Фильтр:", "Filter:"));
-            ui.add(
-                TextEdit::singleline(&mut self.board_filter)
-                    .desired_width(220.0)
-                    .hint_text("Arduino, Pico, RP2350, ESP32..."),
-            );
-        });
+        ui.add(
+            TextEdit::singleline(&mut self.board_filter)
+                .desired_width(220.0)
+                .hint_text("Arduino, Pico, RP2350, ESP32..."),
+        );
         ui.add_space(4.0);
-
         let filter = self.board_filter.to_ascii_lowercase();
-        let custom_boards = self.extensions.enabled_custom_boards();
-
         ScrollArea::vertical()
             .id_salt("boards_catalog_scroll")
             .show(ui, |ui| {
@@ -2407,14 +2647,11 @@ impl FerroApp {
                     .striped(true)
                     .spacing([12.0, 4.0])
                     .show(ui, |ui| {
-                        ui.strong(lang.tr("Плата", "Board"));
-                        ui.strong(lang.tr("Семейство", "Family"));
-                        ui.strong(lang.tr("Чип", "MCU"));
+                        ui.strong("Board");
+                        ui.strong("MCU");
                         ui.strong("Rust target");
                         ui.strong("C++ FQBN");
-                        ui.strong(lang.tr("Прошивка", "Flash"));
                         ui.end_row();
-
                         for b in board_catalog() {
                             if !filter.is_empty()
                                 && !b.name.to_ascii_lowercase().contains(&filter)
@@ -2430,78 +2667,184 @@ impl FerroApp {
                                 self.serial_baud = b.default_baud;
                                 self.sync_pinout_to_board(b.id);
                             }
-                            ui.label(b.family.to_string());
                             ui.label(b.mcu);
                             ui.label(b.rust_target.unwrap_or("—"));
                             ui.label(b.arduino_fqbn.unwrap_or("—"));
-                            ui.label(b.flash_method.to_string());
-                            ui.end_row();
-                        }
-                        for cb in &custom_boards {
-                            if !filter.is_empty()
-                                && !cb.name.to_ascii_lowercase().contains(&filter)
-                                && !cb.mcu.to_ascii_lowercase().contains(&filter)
-                            {
-                                continue;
-                            }
-                            if ui
-                                .selectable_label(self.selected_board_id == cb.id, &cb.name)
-                                .clicked()
-                            {
-                                self.selected_board_id = cb.id.clone();
-                                self.serial_baud = cb.default_baud;
-                            }
-                            ui.label(format!("Plugin ({})", cb.family));
-                            ui.label(&cb.mcu);
-                            ui.label(cb.rust_target.as_deref().unwrap_or("—"));
-                            ui.label(cb.arduino_fqbn.as_deref().unwrap_or("—"));
-                            ui.label(cb.flash_method.to_string());
                             ui.end_row();
                         }
                     });
             });
     }
 
+    fn ui_status_bar(&mut self, ctx: &egui::Context) {
+        let palette = self.palette;
+        let lang = self.lang;
+        egui::TopBottomPanel::bottom("status_bar")
+            .exact_height(24.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.bg_toolbar)
+                    .inner_margin(egui::Margin::symmetric(10, 3)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let lang_badge = self.active_language().label();
+                    ui.label(RichText::new(lang_badge).small().strong().color(palette.accent));
+                    ui.separator();
+                    ui.label(RichText::new(&self.status_message).small().weak());
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .selectable_label(false, RichText::new(lang.code().to_uppercase()).small())
+                            .on_hover_text(lang.tr("Настройки языка", "Language settings"))
+                            .clicked()
+                        {
+                            self.settings_dialog.page = SettingsPage::LanguageUi;
+                            self.settings_dialog.open = true;
+                        }
+                        ui.separator();
+                        let mcp_txt = if let Some(b) = &self.mcp_bridge {
+                            format!("● MCP :{} ({})", b.port(), b.request_count())
+                        } else {
+                            "○ MCP".into()
+                        };
+                        if ui
+                            .selectable_label(
+                                false,
+                                RichText::new(mcp_txt).small().color(if self.mcp_bridge.is_some() {
+                                    Color32::from_rgb(95, 220, 135)
+                                } else {
+                                    palette.text_muted
+                                }),
+                            )
+                            .clicked()
+                        {
+                            self.settings_dialog.page = SettingsPage::McpAi;
+                            self.settings_dialog.open = true;
+                        }
+                        ui.separator();
+                        if ui
+                            .selectable_label(false, RichText::new(&self.lsp_status).small().weak())
+                            .on_hover_text("Ctrl+Space")
+                            .clicked()
+                        {
+                            self.request_lsp_completions();
+                        }
+                        if !self.bottom_open {
+                            ui.separator();
+                            if ui
+                                .selectable_label(false, RichText::new("▲ Dock").small())
+                                .clicked()
+                            {
+                                self.bottom_open = true;
+                            }
+                        }
+                    });
+                });
+            });
+    }
+
     fn ui_code_editor(&mut self, ctx: &egui::Context) {
         let lang = self.lang;
+        let palette = self.palette;
         let snippets = self.extensions.enabled_snippets();
-        let syntax_palette = self.palette.syntax;
-        let accent = self.palette.accent;
-        let muted = self.palette.text_muted;
 
         egui::CentralPanel::default().show(ctx, |ui| {
             let mut close_idx: Option<usize> = None;
             let mut snippet_to_insert: Option<String> = None;
-            let mut trigger_lsp = false;
 
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 for (idx, tab) in self.tabs.iter().enumerate() {
-                    let dirty_mark = if tab.dirty { " *" } else { "" };
+                    let dirty_mark = if tab.dirty { " •" } else { "" };
                     let label = format!("{}{}", tab.title, dirty_mark);
                     if ui.selectable_label(self.active_tab == idx, label).clicked() {
                         self.active_tab = idx;
                     }
-                    if self.tabs.len() > 1 && ui.small_button("×").clicked() {
+                    if self.tabs.len() > 1
+                        && icon_button_sized(
+                            ui,
+                            Icon::Close,
+                            18.0,
+                            &palette,
+                            false,
+                            true,
+                            None,
+                            lang.tr("Закрыть вкладку", "Close tab"),
+                        )
+                        .clicked()
+                    {
                         close_idx = Some(idx);
                     }
                     ui.separator();
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("A+").clicked() {
+                    if icon_button_sized(
+                        ui,
+                        Icon::Plus,
+                        22.0,
+                        &palette,
+                        false,
+                        true,
+                        None,
+                        lang.tr("Увеличить шрифт", "Increase font size"),
+                    )
+                    .clicked()
+                    {
                         self.settings.editor_font_size =
                             (self.settings.editor_font_size + 1.0).min(24.0);
                         let _ = self.settings.save();
                     }
-                    if ui.small_button("A-").clicked() {
+                    if icon_button_sized(
+                        ui,
+                        Icon::Minus,
+                        22.0,
+                        &palette,
+                        false,
+                        true,
+                        None,
+                        lang.tr("Уменьшить шрифт", "Decrease font size"),
+                    )
+                    .clicked()
+                    {
                         self.settings.editor_font_size =
                             (self.settings.editor_font_size - 1.0).max(10.0);
                         let _ = self.settings.save();
                     }
 
+                    // Snippets icon popup
+                    let sn_btn = icon_button_sized(
+                        ui,
+                        Icon::Snippets,
+                        24.0,
+                        &palette,
+                        false,
+                        true,
+                        None,
+                        lang.tr("Вставить сниппет", "Insert snippet"),
+                    );
+                    let sn_popup = ui.make_persistent_id("snippets_popup");
+                    if sn_btn.clicked() {
+                        ui.memory_mut(|m| m.toggle_popup(sn_popup));
+                    }
+                    egui::popup_below_widget(
+                        ui,
+                        sn_popup,
+                        &sn_btn,
+                        egui::PopupCloseBehavior::CloseOnClick,
+                        |ui| {
+                            ui.set_min_width(220.0);
+                            for (_, sn) in &snippets {
+                                if ui.button(&sn.title).clicked() {
+                                    snippet_to_insert = Some(sn.body.clone());
+                                }
+                            }
+                        },
+                    );
+
                     if let Some(tab) = self.tabs.get_mut(self.active_tab) {
                         egui::ComboBox::from_id_salt("tab_lang_switch")
-                            .width(110.0)
+                            .width(105.0)
                             .selected_text(tab.language.label())
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(
@@ -2516,30 +2859,6 @@ impl FerroApp {
                                 );
                             });
                     }
-
-                    ui.menu_button(lang.tr("⚡ Сниппеты", "⚡ Snippets"), |ui| {
-                        for (plugin_name, sn) in &snippets {
-                            if ui
-                                .button(format!("[{}] {}", sn.language.label(), sn.title))
-                                .on_hover_text(plugin_name)
-                                .clicked()
-                            {
-                                snippet_to_insert = Some(sn.body.clone());
-                                ui.close_menu();
-                            }
-                        }
-                    });
-
-                    if ui
-                        .small_button(&self.lsp_status)
-                        .on_hover_text(lang.tr(
-                            "Запросить автодополнение LSP (Ctrl+Space)",
-                            "Trigger LSP autocomplete (Ctrl+Space)",
-                        ))
-                        .clicked()
-                    {
-                        trigger_lsp = true;
-                    }
                 });
             });
 
@@ -2552,31 +2871,25 @@ impl FerroApp {
             if let Some(body) = snippet_to_insert {
                 self.insert_snippet(&body);
             }
-            if trigger_lsp {
-                self.request_lsp_completions();
-            }
-
             ui.separator();
 
-            // Optional LSP completions bar
+            // LSP completions bar
             if self.show_completions && !self.lsp_completions.is_empty() {
-                let mut picked_insert: Option<String> = None;
+                let mut picked: Option<String> = None;
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("LSP:").strong().color(accent));
+                    ui.label(RichText::new("LSP:").strong().color(palette.accent));
                     for item in self.lsp_completions.iter().take(12) {
-                        if ui
-                            .small_button(&item.label)
-                            .on_hover_text(item.detail.as_deref().unwrap_or(""))
-                            .clicked()
-                        {
-                            picked_insert = Some(item.insert_text.clone());
+                        if ui.small_button(&item.label).clicked() {
+                            picked = Some(item.insert_text.clone());
                         }
                     }
-                    if ui.small_button("×").clicked() {
+                    if icon_button_sized(ui, Icon::Close, 20.0, &palette, false, true, None, "Close")
+                        .clicked()
+                    {
                         self.show_completions = false;
                     }
                 });
-                if let Some(ins) = picked_insert {
+                if let Some(ins) = picked {
                     if let Some(tab) = self.tabs.get_mut(self.active_tab) {
                         tab.content.push_str(&ins);
                         tab.dirty = true;
@@ -2592,6 +2905,7 @@ impl FerroApp {
             };
             let code_lang = tab.language;
             let hl_line = tab.highlighted_line;
+            let syntax_palette = palette.syntax;
 
             let line_count = tab.content.lines().count().max(1);
             let mut gutter = String::with_capacity(line_count * 6);
@@ -2611,26 +2925,24 @@ impl FerroApp {
                             egui::Label::new(
                                 RichText::new(gutter)
                                     .font(FontId::monospace(font_size))
-                                    .color(muted),
+                                    .color(palette.text_muted),
                             )
                             .selectable(false),
                         );
-
                         let mut layouter = move |ui: &Ui, text: &str, _wrap_width: f32| {
                             let job = highlight_code(text, code_lang, font_size, syntax_palette);
                             ui.fonts(|f| f.layout_job(job))
                         };
-
-                        let response = ui.add(
+                        let resp = ui.add(
                             TextEdit::multiline(&mut tab.content)
                                 .font(FontId::monospace(font_size))
                                 .code_editor()
-                                .desired_rows(32)
+                                .desired_rows(34)
                                 .desired_width(f32::INFINITY)
                                 .lock_focus(true)
                                 .layouter(&mut layouter),
                         );
-                        if response.changed() {
+                        if resp.changed() {
                             tab.dirty = true;
                             tab.highlighted_line = None;
                         }
@@ -2645,73 +2957,63 @@ impl FerroApp {
         }
         let lang = self.lang;
         let mut open = self.show_command_palette;
-        let mut run_theme: Option<String> = None;
-        let mut run_cmd: Option<ferro_core::PluginCommand> = None;
-        let mut insert_snip: Option<String> = None;
-        let mut action_to_run: Option<&'static str> = None;
+        let mut run_theme = None;
+        let mut run_cmd = None;
+        let mut insert_snip = None;
+        let mut act = None;
 
-        egui::Window::new(lang.tr("⌘ Палитра команд (FerroIDE)", "⌘ Command Palette (FerroIDE)"))
+        egui::Window::new(lang.tr("Палитра команд", "Command Palette"))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
             .default_width(520.0)
-            .anchor(egui::Align2::CENTER_TOP, [0.0, 64.0])
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 56.0])
             .show(ctx, |ui| {
                 let resp = ui.add(
                     TextEdit::singleline(&mut self.palette_query)
                         .desired_width(f32::INFINITY)
-                        .hint_text(lang.tr(
-                            "Поиск команд, тем, сниппетов и плагинов...",
-                            "Search commands, themes, snippets, plugins...",
-                        )),
+                        .hint_text(lang.tr("Поиск команд, тем, плагинов...", "Search commands, themes, plugins...")),
                 );
                 resp.request_focus();
                 ui.separator();
 
                 let q = self.palette_query.to_ascii_lowercase();
                 ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                    // Built-in commands
                     for (id, label) in [
-                        ("verify", lang.tr("Сборка: Проверить проект (Verify)", "Build: Verify Project")),
-                        ("upload", lang.tr("Сборка: Прошить устройство (Upload)", "Build: Upload / Flash Device")),
-                        ("scan", lang.tr("Устройства: Сканировать COM и UF2", "Devices: Scan COM & UF2")),
-                        ("lsp", lang.tr("LSP: Автодополнение (Ctrl+Space)", "LSP: Trigger Autocomplete")),
-                        ("lang_ru", "Language: Русский (RU)"),
-                        ("lang_en", "Language: English (EN)"),
-                        ("lang_auto", "Language: Auto (System)"),
-                        ("pinout", lang.tr("Вид: Открыть распиновку плат", "View: Open Pinout Viewer")),
-                        ("plotter", lang.tr("Вид: Открыть Serial Plotter", "View: Open Serial Plotter")),
+                        ("verify", lang.tr("Сборка: Проверить проект", "Build: Verify Project")),
+                        ("upload", lang.tr("Сборка: Прошить устройство", "Build: Flash Device")),
+                        ("settings", lang.tr("Открыть настройки (Ctrl+,)", "Open Settings (Ctrl+,)")),
+                        ("mcp", lang.tr("AI / MCP: Настройки и конфиг", "AI / MCP: Settings & Config")),
+                        ("terminal", lang.tr("Вид: Открыть Терминал / AI CLI", "View: Open Terminal / AI CLI")),
+                        ("pinout", lang.tr("Вид: Распиновка плат", "View: Pinout Viewer")),
+                        ("plotter", lang.tr("Вид: Serial Plotter", "View: Serial Plotter")),
+                        ("lang_ru", "Language: Русский"),
+                        ("lang_en", "Language: English"),
                     ] {
                         if q.is_empty() || label.to_ascii_lowercase().contains(&q) {
                             if ui.selectable_label(false, label).clicked() {
-                                action_to_run = Some(id);
+                                act = Some(id);
                             }
                         }
                     }
-
-                    // Themes
                     for theme in &self.extensions.themes {
-                        let lbl = format!("🎨 Theme: {}", theme.name);
+                        let lbl = format!("Theme: {}", theme.name);
                         if q.is_empty() || lbl.to_ascii_lowercase().contains(&q) {
                             if ui.selectable_label(false, lbl).clicked() {
                                 run_theme = Some(theme.id.clone());
                             }
                         }
                     }
-
-                    // Plugin Commands
                     for (pname, cmd) in self.extensions.enabled_commands() {
-                        let lbl = format!("🧩 [{}] {}", pname, cmd.title);
+                        let lbl = format!("[{}] {}", pname, cmd.title);
                         if q.is_empty() || lbl.to_ascii_lowercase().contains(&q) {
                             if ui.selectable_label(false, lbl).clicked() {
                                 run_cmd = Some(cmd);
                             }
                         }
                     }
-
-                    // Plugin Snippets
-                    for (pname, sn) in self.extensions.enabled_snippets() {
-                        let lbl = format!("⚡ Snippet [{}]: {}", pname, sn.title);
+                    for (_, sn) in self.extensions.enabled_snippets() {
+                        let lbl = format!("Snippet: {}", sn.title);
                         if q.is_empty() || lbl.to_ascii_lowercase().contains(&q) {
                             if ui.selectable_label(false, lbl).clicked() {
                                 insert_snip = Some(sn.body);
@@ -2722,31 +3024,42 @@ impl FerroApp {
             });
 
         self.show_command_palette = open;
-
         if let Some(tid) = run_theme {
             self.apply_theme(ctx, &tid);
             self.show_command_palette = false;
         }
-        if let Some(cmd) = run_cmd {
-            self.run_plugin_command(&cmd);
+        if let Some(c) = run_cmd {
+            self.run_plugin_command(&c);
             self.show_command_palette = false;
         }
-        if let Some(body) = insert_snip {
-            self.insert_snippet(&body);
+        if let Some(b) = insert_snip {
+            self.insert_snippet(&b);
             self.show_command_palette = false;
         }
-        if let Some(act) = action_to_run {
+        if let Some(a) = act {
             self.show_command_palette = false;
-            match act {
+            match a {
                 "verify" => self.trigger_verify_or_upload(false),
                 "upload" => self.trigger_verify_or_upload(true),
-                "scan" => self.refresh_devices_now(),
-                "lsp" => self.request_lsp_completions(),
+                "settings" => self.settings_dialog.open = true,
+                "mcp" => {
+                    self.settings_dialog.page = SettingsPage::McpAi;
+                    self.settings_dialog.open = true;
+                }
+                "terminal" => {
+                    self.bottom_open = true;
+                    self.bottom_tab = BottomTab::Terminal;
+                }
+                "pinout" => {
+                    self.bottom_open = true;
+                    self.bottom_tab = BottomTab::Pinout;
+                }
+                "plotter" => {
+                    self.bottom_open = true;
+                    self.bottom_tab = BottomTab::SerialPlotter;
+                }
                 "lang_ru" => self.set_language_pref(LanguagePreference::Ru),
                 "lang_en" => self.set_language_pref(LanguagePreference::En),
-                "lang_auto" => self.set_language_pref(LanguagePreference::Auto),
-                "pinout" => self.bottom_tab = BottomTab::Pinout,
-                "plotter" => self.bottom_tab = BottomTab::SerialPlotter,
                 _ => {}
             }
         }
@@ -2755,42 +3068,130 @@ impl FerroApp {
 
 impl eframe::App for FerroApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_background_tasks();
+        self.poll_background_tasks(ctx);
 
-        if self.serial.is_connected() || self.build_rx.is_some() || self.lib_loading {
-            ctx.request_repaint_after(Duration::from_millis(50));
+        if self.serial.is_connected()
+            || self.build_rx.is_some()
+            || self.lib_loading
+            || self.mcp_bridge.is_some()
+        {
+            ctx.request_repaint_after(Duration::from_millis(80));
         }
 
-        // Global shortcuts
-        let (save_pressed, palette_pressed, lsp_pressed, esc_pressed) = ctx.input(|i| {
+        let (save, palette_key, settings_key, lsp_key, esc) = ctx.input(|i| {
             (
                 i.modifiers.ctrl && i.key_pressed(egui::Key::S),
                 (i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::P))
                     || i.key_pressed(egui::Key::F1),
+                i.modifiers.ctrl && i.key_pressed(egui::Key::Comma),
                 i.modifiers.ctrl && i.key_pressed(egui::Key::Space),
                 i.key_pressed(egui::Key::Escape),
             )
         });
-        if save_pressed {
+        if save {
             self.save_active_tab();
         }
-        if palette_pressed {
+        if palette_key {
             self.show_command_palette = !self.show_command_palette;
             self.palette_query.clear();
         }
-        if lsp_pressed {
+        if settings_key {
+            self.settings_dialog.open = !self.settings_dialog.open;
+        }
+        if lsp_key {
             self.request_lsp_completions();
         }
-        if esc_pressed {
+        if esc {
             self.show_command_palette = false;
             self.show_completions = false;
+            self.settings_dialog.open = false;
         }
 
-        self.ui_top_toolbar(ctx);
-        self.ui_bottom_panel(ctx);
-        self.ui_left_sidebar(ctx);
+        self.ui_top_command_bar(ctx);
+        self.ui_status_bar(ctx);
+        self.ui_bottom_dock(ctx);
+        self.ui_activity_rail(ctx);
+        self.ui_sidebar_drawer(ctx);
         self.ui_code_editor(ctx);
         self.ui_command_palette(ctx);
+
+        // Render `dpxrs-ws`-style searchable multi-page Settings view on top
+        let mcp_running = self.mcp_bridge.is_some();
+        let mcp_reqs = self
+            .mcp_bridge
+            .as_ref()
+            .map(McpBridgeServer::request_count)
+            .unwrap_or(0);
+        let actions = show_settings_view(
+            ctx,
+            &mut self.settings_dialog,
+            &mut self.settings,
+            &self.extensions,
+            self.lang,
+            &self.palette,
+            mcp_running,
+            mcp_reqs,
+        );
+        if actions.close {
+            self.settings_dialog.open = false;
+        }
+        if let Some(tid) = actions.apply_theme {
+            self.apply_theme(ctx, &tid);
+        }
+        if let Some(pref) = actions.set_lang {
+            self.set_language_pref(pref);
+        }
+        if actions.settings_changed {
+            let _ = self.settings.save();
+        }
+        if actions.restart_mcp_bridge {
+            self.restart_mcp_bridge();
+        }
+        if actions.copy_mcp_config {
+            self.copy_mcp_config_to_clipboard(ctx);
+        }
+        if actions.reload_extensions {
+            self.reload_extensions(ctx);
+        }
+        if actions.import_theme_json {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("FerroIDE Theme JSON", &["json"])
+                .pick_file()
+            {
+                let dest = AppSettings::user_themes_dir().join(
+                    path.file_name()
+                        .unwrap_or_else(|| std::ffi::OsStr::new("custom-theme.json")),
+                );
+                if std::fs::copy(&path, &dest).is_ok() {
+                    self.reload_extensions(ctx);
+                }
+            }
+        }
+        if actions.install_plugin_json {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("FerroIDE Plugin JSON", &["json"])
+                .pick_file()
+            {
+                if ExtensionRegistry::install_plugin_file(&path).is_ok() {
+                    self.reload_extensions(ctx);
+                }
+            }
+        }
+        if let Some(pid) = actions.scaffold_plugin {
+            if let Ok(path) = ExtensionRegistry::scaffold_sample_plugin(&pid) {
+                self.reload_extensions(ctx);
+                self.open_file_in_tab(&path);
+                self.settings_dialog.open = false;
+            }
+        }
+        if let Some((pid, en)) = actions.toggle_plugin {
+            self.settings.set_plugin_enabled(&pid, en);
+            let _ = self.settings.save();
+            self.reload_extensions(ctx);
+        }
+        if let Some(p) = actions.open_file {
+            self.open_file_in_tab(&p);
+        }
     }
 }
 

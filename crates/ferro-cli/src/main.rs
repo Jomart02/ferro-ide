@@ -1,7 +1,8 @@
 use clap::{Parser, Subcommand};
 use ferro_core::{
-    board::board_catalog, detect_system_language, uf2, AppSettings, DeviceConfidence,
-    DeviceScanner, ExtensionRegistry, LineEnding, SerialMonitor, ToolchainScanner,
+    board::board_catalog, detect_system_language, generate_mcp_client_config,
+    run_stdio_mcp_server, uf2, AppSettings, DeviceConfidence, DeviceScanner, ExtensionRegistry,
+    LineEnding, SerialMonitor, ToolchainScanner, DEFAULT_MCP_PORT,
 };
 use std::io::{self, BufRead};
 use std::path::PathBuf;
@@ -48,6 +49,17 @@ enum Commands {
         #[arg(short, long, default_value_t = 115200)]
         baud: u32,
     },
+    /// Run FerroIDE as an MCP (Model Context Protocol) JSON-RPC stdio server for AI agents
+    Mcp {
+        /// Port of the live FerroIDE GUI bridge (auto-falls back to headless mode if GUI is closed)
+        #[arg(long, default_value_t = DEFAULT_MCP_PORT)]
+        bridge_port: u16,
+    },
+    /// Print ready-to-paste `mcpServers` JSON config for Claude / Cursor / Antigravity / Codex
+    McpConfig {
+        #[arg(long, default_value_t = DEFAULT_MCP_PORT)]
+        bridge_port: u16,
+    },
 }
 
 fn main() {
@@ -59,6 +71,13 @@ fn main() {
         Commands::Plugins => cmd_plugins(),
         Commands::Uf2 { elf, out, board } => cmd_uf2(&elf, &out, &board),
         Commands::Monitor { port, baud } => cmd_monitor(&port, baud),
+        Commands::Mcp { bridge_port } => run_stdio_mcp_server(bridge_port),
+        Commands::McpConfig { bridge_port } => {
+            let exe = std::env::current_exe()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "ferro".into());
+            println!("{}", generate_mcp_client_config(&exe, bridge_port));
+        }
     }
 }
 

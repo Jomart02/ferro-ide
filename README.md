@@ -44,6 +44,14 @@
   - Встроенный JSON-RPC LSP-клиент для **`rust-analyzer`** и **`clangd`** (`Ctrl+Space` автодополнение + живые диагностики).
   - **Serial Monitor** + **Serial Plotter** (графики нескольких каналов с датчиков в реальном времени).
   - Интерактивный **Pinout Viewer** (Arduino Uno R3, Arduino Nano, Raspberry Pi Pico / Pico 2, Raspberry Pi 40-pin GPIO).
+- **🤖 Встроенный MCP-сервер + Live IDE Bridge + Встроенный Терминал для ИИ:**
+  - Запущенная **FerroIDE** автоматически поднимает локальный MCP-мост (`http://127.0.0.1:43117/mcp`, `GET /state`, `GET /health`), а команда `ferro mcp` запускает стандартный **MCP stdio-сервер** для Antigravity, Claude Code, Cursor, Codex CLI и любых других AI-агентов.
+  - Нейросеть **видит всё то же самое, что видит человек в IDE** (открытые вкладки, текущий код в редакторе включая несохранённые правки, выбранную плату/COM-порт, подключённые платы, живой вывод Serial Monitor, показания Serial Plotter, ошибки компилятора/LSP) и может **редактировать код прямо в открытой вкладке, собирать, прошивать платы, слать команды в Serial и ставить библиотеки** в реальном времени!
+  - Если GUI не запущен — `ferro mcp` автоматически работает в автономном headless-режиме прямо с железом через `ferro-core`.
+  - Встроенный **Терминал / AI CLI** в нижней панели автоматически получает `FERRO_MCP_URL` — можно запускать любые CLI (`claude`, `codex`, `gemini`, `ferro`, `cargo`, `arduino-cli`) прямо внутри IDE.
+- **✨ Современный оригинальный интерфейс (не копия Arduino IDE):**
+  - Чистый Workbench с вертикальной **Activity Rail** слева (сворачиваемая боковая панель), центральной **Command Bar (`Ctrl+Shift+P`)**, нижней строкой статуса и **векторными кнопками-иконками без текстового шума** (с всплывающими подсказками).
+  - **Настройки (`Ctrl+,`) в стиле `dpxrs-ws`:** плавающая карточка с затемнением или полноэкранный режим, левое двухуровневое дерево разделов с **мгновенным поиском и бейджами числа совпадений**, отдельные страницы и чистые карточки `SettingCard` / `SettingRow` с `ToggleSwitch`.
 - **🍓 Raspberry Pi Linux SBC (SSH/SCP) и SWD `probe-rs` RTT:**
   - Деплой, сборка и запуск Rust/C++ приложений прямо на Raspberry Pi 3/4/5/Zero по SSH/SCP с выводом консоли в IDE + SWD-отладка и RTT-логи через `probe-rs`.
 
@@ -84,4 +92,6 @@ cargo run -p ferro-cli -- doctor        # Диагностика тулчейн�
 cargo run -p ferro-cli -- boards        # Каталог всех плат (встроенные + плагины)
 cargo run -p ferro-cli -- plugins       # Список установленных плагинов и тем
 cargo run -p ferro-cli -- uf2 app.elf E:\app.uf2 --board rpi-pico
+cargo run -p ferro-cli -- mcp           # Запуск MCP stdio-сервера для нейросетей (live-мост к IDE или headless)
+cargo run -p ferro-cli -- mcp-config    # Вывести готовый JSON-конфиг mcpServers
 ```

@@ -1,3 +1,4 @@
+use crate::icons::{icon_button_sized, Icon};
 use crate::theme_ui::UiPalette;
 use egui::{Color32, FontId, Pos2, Rect, RichText, Stroke, Ui, Vec2};
 use ferro_core::{PlotterBuffer, UiLanguage};
@@ -21,24 +22,49 @@ pub fn show_serial_plotter(
     demo_phase: &mut f64,
 ) {
     ui.horizontal_wrapped(|ui| {
-        let pause_lbl = if plotter.paused {
-            lang.tr("▶ Продолжить", "▶ Resume")
+        let pause_icon = if plotter.paused {
+            Icon::Play
         } else {
-            lang.tr("⏸ Пауза", "⏸ Pause")
+            Icon::Stop
         };
-        if ui.button(pause_lbl).clicked() {
+        let pause_tip = if plotter.paused {
+            lang.tr("Продолжить запись графика", "Resume plotter")
+        } else {
+            lang.tr("Пауза графика", "Pause plotter")
+        };
+        if icon_button_sized(ui, pause_icon, 26.0, palette, plotter.paused, true, None, pause_tip)
+            .clicked()
+        {
             plotter.paused = !plotter.paused;
         }
-        if ui.button(lang.tr("Очистить", "Clear")).clicked() {
+        if icon_button_sized(
+            ui,
+            Icon::Trash,
+            26.0,
+            palette,
+            false,
+            true,
+            None,
+            lang.tr("Очистить график", "Clear plotter"),
+        )
+        .clicked()
+        {
             plotter.clear();
         }
-        if ui
-            .button(lang.tr("📈 Тестовый сигнал", "📈 Demo Wave"))
-            .on_hover_text(lang.tr(
-                "Добавить тестовые точки синуса и косинуса для проверки плоттера",
-                "Inject sample sine/cosine data points to preview the plotter",
-            ))
-            .clicked()
+        if icon_button_sized(
+            ui,
+            Icon::Wave,
+            26.0,
+            palette,
+            false,
+            true,
+            Some(palette.accent),
+            lang.tr(
+                "Сгенерировать тестовый сигнал (sin/cos)",
+                "Inject sample sine/cosine wave",
+            ),
+        )
+        .clicked()
         {
             for _ in 0..40 {
                 *demo_phase += 0.18;
@@ -124,7 +150,6 @@ pub fn show_serial_plotter(
         Pos2::new(rect.right() - 10.0, rect.bottom() - 10.0),
     );
 
-    // Horizontal grid lines + Y labels
     let grid_steps = 4;
     for s in 0..=grid_steps {
         let t = s as f32 / grid_steps as f32;
@@ -143,7 +168,6 @@ pub fn show_serial_plotter(
         );
     }
 
-    // Draw waveforms
     for (idx, (_, series)) in plotter.channels.iter().enumerate() {
         if series.len() < 2 {
             continue;

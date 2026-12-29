@@ -1,7 +1,9 @@
 mod app;
 mod highlight;
+mod icons;
 mod pinout_ui;
 mod plotter_ui;
+mod settings_ui;
 mod theme_ui;
 
 use app::FerroApp;
@@ -27,7 +29,6 @@ fn main() -> eframe::Result {
     )
 }
 
-/// Load system fonts (Windows Segoe UI & Consolas) for crisp Cyrillic & code rendering.
 fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
