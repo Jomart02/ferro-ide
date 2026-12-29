@@ -317,8 +317,13 @@ pub fn show_settings_view(
 
     egui::Area::new(egui::Id::new("settings_surface"))
         .fixed_pos(card_rect.min)
+        .constrain(false)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
+            // Expand the Area's min_rect to the full card_rect so egui's Foreground layer
+            // owns the entire dialog rect for hit-testing and mouse-wheel scrolling.
+            ui.advance_cursor_after_rect(card_rect);
+
             let painter = ui.painter();
             if !expanded {
                 let shadow = egui::Shadow {
@@ -481,11 +486,13 @@ pub fn show_settings_view(
             });
 
             // 2. Left SectionTree UI
+            let tree_inner = tree_rect.shrink2(Vec2::new(10.0, 10.0));
             let mut tree_ui = ui.new_child(
                 egui::UiBuilder::new()
-                    .max_rect(tree_rect.shrink2(Vec2::new(10.0, 10.0)))
+                    .max_rect(tree_inner)
                     .layout(Layout::top_down(Align::Min)),
             );
+            tree_ui.set_clip_rect(tree_inner);
             tree_ui.spacing_mut().item_spacing.y = 2.0;
             show_section_tree(&mut tree_ui, state, live_settings, lang, palette);
 
@@ -494,16 +501,19 @@ pub fn show_settings_view(
                 Pos2::new(card_rect.left() + tree_w + 1.0, card_rect.top() + header_h + 1.0),
                 Vec2::new(right_w, body_h),
             );
+            let page_inner = page_rect.shrink2(Vec2::new(24.0, 16.0));
             let mut page_ui = ui.new_child(
                 egui::UiBuilder::new()
-                    .max_rect(page_rect.shrink2(Vec2::new(24.0, 16.0)))
+                    .max_rect(page_inner)
                     .layout(Layout::top_down(Align::Min)),
             );
+            page_ui.set_clip_rect(page_inner);
             ScrollArea::vertical()
-                .id_salt("settings_page_scroll")
+                .id_salt(("settings_page_scroll", state.page as usize))
+                .max_height(page_inner.height())
                 .auto_shrink([false, false])
                 .show(&mut page_ui, |ui| {
-                    ui.set_max_width(780.0);
+                    ui.set_max_width((page_inner.width() - 12.0).min(780.0));
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                     show_page_content(
                         ui,
@@ -611,9 +621,11 @@ fn show_section_tree(
     palette: &UiPalette,
 ) {
     let needle = state.search.trim().to_string();
+    let max_h = ui.available_height();
 
     ScrollArea::vertical()
         .id_salt("settings_tree_scroll")
+        .max_height(max_h)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let row_w = ui.available_width();
@@ -732,12 +744,12 @@ fn setting_row(
     palette: &UiPalette,
     needle: &str,
     title: &str,
-    description: &str,
+    search_keywords: &str,
     show_divider: bool,
     control: impl FnOnce(&mut Ui),
 ) {
     let matched = !needle.is_empty()
-        && format!("{} {}", title, description)
+        && format!("{} {}", title, search_keywords)
             .to_ascii_lowercase()
             .contains(&needle.to_ascii_lowercase());
 
@@ -745,29 +757,15 @@ fn setting_row(
         egui::Frame::NONE
             .fill(palette.accent.gamma_multiply(0.10))
             .corner_radius(CornerRadius::same(5))
-            .inner_margin(egui::Margin::symmetric(6, 6))
+            .inner_margin(egui::Margin::symmetric(6, 5))
     } else {
-        egui::Frame::NONE.inner_margin(egui::Margin::symmetric(2, 6))
+        egui::Frame::NONE.inner_margin(egui::Margin::symmetric(2, 5))
     };
 
     frame.show(ui, |ui| {
-        let total_w = ui.available_width();
-        let text_w = (total_w - 230.0).max(180.0);
         ui.horizontal(|ui| {
-            ui.allocate_ui_with_layout(
-                Vec2::new(text_w, 0.0),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    ui.label(RichText::new(title).strong().size(13.5));
-                    if !description.is_empty() {
-                        ui.label(
-                            RichText::new(description)
-                                .size(12.0)
-                                .color(palette.text_muted),
-                        );
-                    }
-                },
-            );
+            ui.set_min_height(26.0);
+            ui.label(RichText::new(title).size(13.5));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 control(ui);
             });
@@ -1007,15 +1005,6 @@ fn show_page_content(
                         }
                     });
                     ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "{}: {}",
-                            lang.tr("Папка плагинов", "Plugins directory"),
-                            AppSettings::user_plugins_dir().display()
-                        ))
-                        .small()
-                        .color(palette.text_muted),
-                    );
                     ui.separator();
 
                     let total = extensions.plugins.len();
@@ -1148,12 +1137,8 @@ fn show_page_content(
 
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(lang.tr(
-                                "Конфиг для подключения любой нейросети / CLI:",
-                                "Config snippet for any AI client / CLI:",
-                            ))
-                            .small()
-                            .color(palette.text_muted),
+                            RichText::new("MCP JSON")
+                                .size(13.0),
                         );
                         if icon_button_sized(
                             ui,
@@ -1209,16 +1194,6 @@ fn show_panels_cards(
     palette: &UiPalette,
     needle: &str,
 ) {
-    ui.label(
-        RichText::new(lang.tr(
-            "Скрытые элементы исчезают с панелей, но их всегда можно открыть через поиск (Ctrl+Shift+P) — они временно появятся на своём месте до переключения на другую вкладку.",
-            "Hidden items are removed from the bars, but can still be opened anytime via Search (Ctrl+Shift+P) — they appear temporarily in place until you switch to another tab.",
-        ))
-        .small()
-        .color(palette.text_muted),
-    );
-    ui.add_space(10.0);
-
     setting_card(
         ui,
         palette,
@@ -1337,16 +1312,6 @@ fn show_themes_card(
                         });
                 },
             );
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(format!(
-                    "{}: {}",
-                    lang.tr("Папка тем", "Themes dir"),
-                    AppSettings::user_themes_dir().display()
-                ))
-                .small()
-                .color(palette.text_muted),
-            );
         },
     );
 }
@@ -1372,20 +1337,9 @@ fn show_hotkeys_card(
     setting_card(
         ui,
         palette,
-        lang.tr(
-            "Горячие клавиши (нажмите на комбинацию для переназначения)",
-            "Keybindings (click a shortcut to record a new key combination)",
-        ),
+        lang.tr("Горячие клавиши", "Keybindings"),
         |ui| {
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(lang.tr(
-                        "Поддерживаются F11 (полный экран), перестановка строк, дублирование, комментарии, поиск/замена и др.",
-                        "Supports F11 fullscreen, move/duplicate/delete/comment lines, find/replace, and all IDE actions.",
-                    ))
-                    .small()
-                    .color(palette.text_muted),
-                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .small_button(lang.tr("Сбросить все", "Reset all"))
@@ -1517,11 +1471,19 @@ fn show_ssh_card(
         palette,
         lang.tr("Профиль Raspberry Pi (SSH / SCP)", "Raspberry Pi Profile (SSH / SCP)"),
         |ui| {
-            setting_row(ui, palette, needle, "Host / IP", "raspberrypi.local / 192.168.x.x", true, |ui| {
-                ui.add(TextEdit::singleline(&mut prof.host).desired_width(210.0));
+            setting_row(ui, palette, needle, "Host / IP", "raspberrypi.local", true, |ui| {
+                ui.add(
+                    TextEdit::singleline(&mut prof.host)
+                        .desired_width(210.0)
+                        .hint_text("raspberrypi.local"),
+                );
             });
-            setting_row(ui, palette, needle, "Username", "pi / ubuntu / root", true, |ui| {
-                ui.add(TextEdit::singleline(&mut prof.username).desired_width(210.0));
+            setting_row(ui, palette, needle, "Username", "pi ubuntu root", true, |ui| {
+                ui.add(
+                    TextEdit::singleline(&mut prof.username)
+                        .desired_width(210.0)
+                        .hint_text("pi"),
+                );
             });
             setting_row(
                 ui,
@@ -1531,7 +1493,11 @@ fn show_ssh_card(
                 "/home/pi/ferro-app",
                 true,
                 |ui| {
-                    ui.add(TextEdit::singleline(&mut prof.remote_dir).desired_width(210.0));
+                    ui.add(
+                        TextEdit::singleline(&mut prof.remote_dir)
+                            .desired_width(210.0)
+                            .hint_text("/home/pi/ferro-app"),
+                    );
                 },
             );
             setting_row(
