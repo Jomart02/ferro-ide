@@ -1133,9 +1133,14 @@ fn show_page_content(
                     );
                     ui.add_space(6.0);
 
+                    let cli_bin = if cfg!(target_os = "windows") {
+                        "ferro.exe"
+                    } else {
+                        "ferro"
+                    };
                     let ferro_cli = std::env::current_exe()
                         .ok()
-                        .and_then(|p| p.parent().map(|d| d.join("ferro.exe")))
+                        .and_then(|p| p.parent().map(|d| d.join(cli_bin)))
                         .filter(|p| p.is_file())
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "ferro".to_string());

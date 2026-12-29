@@ -512,9 +512,14 @@ impl FerroApp {
     }
 
     fn copy_mcp_config_to_clipboard(&mut self, ctx: &egui::Context) {
+        let cli_bin = if cfg!(target_os = "windows") {
+            "ferro.exe"
+        } else {
+            "ferro"
+        };
         let ferro_cli = std::env::current_exe()
             .ok()
-            .and_then(|p| p.parent().map(|d| d.join("ferro.exe")))
+            .and_then(|p| p.parent().map(|d| d.join(cli_bin)))
             .filter(|p| p.is_file())
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "ferro".to_string());
@@ -3112,8 +3117,12 @@ impl FerroApp {
         );
         top_ui.add(
             TextEdit::singleline(&mut self.serial_port_override)
-                .desired_width(88.0)
-                .hint_text("COM3"),
+                .desired_width(96.0)
+                .hint_text(if cfg!(target_os = "windows") {
+                    "COM3"
+                } else {
+                    "/dev/ttyUSB0"
+                }),
         );
         egui::ComboBox::from_id_salt("baud_combo")
             .width(82.0)

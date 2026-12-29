@@ -117,7 +117,17 @@ impl EmbeddedTerminal {
             c.arg("-NoLogo");
             c
         } else {
-            CommandBuilder::new("bash")
+            let shell = std::env::var("SHELL")
+                .ok()
+                .filter(|s| !s.trim().is_empty() && Path::new(s).exists())
+                .unwrap_or_else(|| {
+                    if Path::new("/bin/bash").exists() {
+                        "/bin/bash".to_string()
+                    } else {
+                        "/bin/sh".to_string()
+                    }
+                });
+            CommandBuilder::new(shell)
         };
 
         cmd.env("FERRO_MCP_URL", format!("http://127.0.0.1:{}/mcp", mcp_port));

@@ -212,7 +212,20 @@ fn locate_tool(kind: ToolKind) -> Option<PathBuf> {
 
 fn extra_candidates(kind: ToolKind, exe: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
+    let home = env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
     let local_app_data = env::var_os("LOCALAPPDATA").map(PathBuf::from);
+
+    // Common Unix user/system bin locations
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(h) = &home {
+            out.push(h.join(".local").join("bin").join(exe));
+        }
+        out.push(PathBuf::from("/usr/local/bin").join(exe));
+        out.push(PathBuf::from("/usr/bin").join(exe));
+    }
 
     match kind {
         ToolKind::ArduinoCli | ToolKind::Clangd => {
@@ -223,16 +236,44 @@ fn extra_candidates(kind: ToolKind, exe: &str) -> Vec<PathBuf> {
                 .join("resources")
                 .join(exe);
 
-            out.push(PathBuf::from(r"C:\Programming\arduino\Arduino IDE").join(&sub));
-            out.push(PathBuf::from(r"C:\Program Files\Arduino IDE").join(&sub));
-            if let Some(lad) = &local_app_data {
-                out.push(lad.join("Programs").join("Arduino IDE").join(&sub));
+            #[cfg(target_os = "windows")]
+            {
+                out.push(PathBuf::from(r"C:\Programming\arduino\Arduino IDE").join(&sub));
+                out.push(PathBuf::from(r"C:\Program Files\Arduino IDE").join(&sub));
+                if let Some(lad) = &local_app_data {
+                    out.push(lad.join("Programs").join("Arduino IDE").join(&sub));
+                }
+            }
+
+            #[cfg(target_os = "linux")]
+            {
+                out.push(PathBuf::from("/opt/arduino-ide").join(&sub));
+                out.push(PathBuf::from("/usr/lib/arduino-ide").join(&sub));
+                if let Some(h) = &home {
+                    out.push(h.join("arduino-ide").join(&sub));
+                    out.push(h.join(".local").join("share").join("arduino-ide").join(&sub));
+                }
+            }
+
+            #[cfg(target_os = "macos")]
+            {
+                out.push(
+                    PathBuf::from("/Applications/Arduino IDE.app/Contents/Resources/app/lib/backend/resources")
+                        .join(exe),
+                );
             }
         }
         ToolKind::Avrdude => {
+            let mut arduino15_bases = Vec::new();
             if let Some(lad) = &local_app_data {
-                let base = lad
-                    .join("Arduino15")
+                arduino15_bases.push(lad.join("Arduino15"));
+            }
+            if let Some(h) = &home {
+                arduino15_bases.push(h.join(".arduino15"));
+                arduino15_bases.push(h.join("Library").join("Arduino15"));
+            }
+            for a15 in arduino15_bases {
+                let base = a15
                     .join("packages")
                     .join("arduino")
                     .join("tools")
