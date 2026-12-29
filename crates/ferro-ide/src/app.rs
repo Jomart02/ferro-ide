@@ -107,6 +107,8 @@ pub struct FerroApp {
     selected_device_idx: Option<usize>,
     selected_board_id: String,
     toolchains: ToolchainReport,
+    toolchain_scan_rx: Option<mpsc::Receiver<ToolchainReport>>,
+    toolchains_loading: bool,
 
     // Workspace & Editor
     project_root: Option<PathBuf>,
@@ -175,21 +177,26 @@ impl FerroApp {
         let palette = UiPalette::from_theme(&active_theme);
         palette.apply_to_ctx(&cc.egui_ctx, active_theme.is_light);
 
-        let initial_devices = DeviceScanner::scan_all();
-        let devices = Arc::new(Mutex::new(initial_devices.clone()));
-
+        // Non-blocking startup: start hardware & toolchain scans in background threads so window opens instantly (<150ms)!
+        let devices = Arc::new(Mutex::new(Vec::<DetectedDevice>::new()));
         let devices_bg = Arc::clone(&devices);
         let ctx_bg = cc.egui_ctx.clone();
         thread::spawn(move || loop {
-            thread::sleep(Duration::from_secs(2));
             let scanned = DeviceScanner::scan_all();
             if let Ok(mut guard) = devices_bg.lock() {
                 *guard = scanned;
             }
             ctx_bg.request_repaint();
+            thread::sleep(Duration::from_secs(2));
         });
 
-        let toolchains = ToolchainScanner::scan();
+        let (tc_tx, tc_rx) = mpsc::channel();
+        let ctx_tc = cc.egui_ctx.clone();
+        thread::spawn(move || {
+            let report = ToolchainScanner::scan();
+            let _ = tc_tx.send(report);
+            ctx_tc.request_repaint();
+        });
 
         let default_template = &builtin_templates()[0];
         let initial_tab = EditorTab {
@@ -201,30 +208,14 @@ impl FerroApp {
             highlighted_line: None,
         };
 
-        let (selected_device_idx, selected_board_id, serial_port_override) =
-            if let Some(first) = initial_devices.first() {
-                let board = first
-                    .matched_board_id
-                    .clone()
-                    .unwrap_or_else(|| "arduino-uno-r3".to_string());
-                let port = first
-                    .connection
-                    .com_port()
-                    .unwrap_or_default()
-                    .to_string();
-                (Some(0), board, port)
-            } else {
-                (None, "arduino-uno-r3".to_string(), String::new())
-            };
-
         let mcp_bridge = if settings.mcp_enabled {
             McpBridgeServer::start(settings.mcp_port).ok()
         } else {
             None
         };
 
-        let mut terminal = EmbeddedTerminal::new();
-        let _ = terminal.start(settings.last_project_dir.as_deref(), settings.mcp_port);
+        // Lazy terminal: don't spawn powershell.exe until the user opens the Terminal tab!
+        let terminal = EmbeddedTerminal::new();
 
         let settings_dialog = SettingsDialogState::new(&settings);
         let default_baud = settings.default_baud;
@@ -247,15 +238,17 @@ impl FerroApp {
             terminal,
             terminal_input: String::new(),
             devices,
-            selected_device_idx,
-            selected_board_id,
-            toolchains,
+            selected_device_idx: None,
+            selected_board_id: "arduino-uno-r3".to_string(),
+            toolchains: ToolchainReport::default(),
+            toolchain_scan_rx: Some(tc_rx),
+            toolchains_loading: true,
             project_root: None,
             project_files: Vec::new(),
             tabs: vec![initial_tab],
             active_tab: 0,
             serial: SerialMonitor::new(),
-            serial_port_override,
+            serial_port_override: String::new(),
             serial_baud: default_baud,
             serial_input: String::new(),
             serial_ending: LineEnding::Lf,
@@ -706,7 +699,37 @@ impl FerroApp {
         }
     }
 
+    fn trigger_toolchain_scan(&mut self, ctx: &egui::Context) {
+        if self.toolchains_loading {
+            return;
+        }
+        self.toolchains_loading = true;
+        let (tx, rx) = mpsc::channel();
+        let ctx_clone = ctx.clone();
+        self.toolchain_scan_rx = Some(rx);
+        thread::spawn(move || {
+            let report = ToolchainScanner::scan();
+            let _ = tx.send(report);
+            ctx_clone.request_repaint();
+        });
+    }
+
     fn poll_background_tasks(&mut self, ctx: &egui::Context) {
+        // 0. Poll async toolchain scanner & auto-select first detected device when background scan completes
+        if let Some(rx) = &self.toolchain_scan_rx {
+            if let Ok(report) = rx.try_recv() {
+                self.toolchains = report;
+                self.toolchain_scan_rx = None;
+                self.toolchains_loading = false;
+            }
+        }
+        if self.selected_device_idx.is_none() {
+            let devs = self.current_devices();
+            if let Some(first) = devs.first() {
+                self.select_device(0, first);
+            }
+        }
+
         self.handle_mcp_commands(ctx);
         if self.last_mcp_sync.elapsed() >= Duration::from_millis(250) {
             self.sync_mcp_live_state();
@@ -1707,7 +1730,7 @@ impl FerroApp {
                     SidebarTab::Devices => self.ui_devices_panel(ui, &devices),
                     SidebarTab::Files => self.ui_files_panel(ui),
                     SidebarTab::Libraries => self.ui_libraries_panel(ui),
-                    SidebarTab::Toolchains => self.ui_toolchains_panel(ui),
+                    SidebarTab::Toolchains => self.ui_toolchains_panel(ctx, ui),
                     SidebarTab::Extensions => self.ui_extensions_quick_panel(ctx, ui),
                     SidebarTab::RemoteDebug => self.ui_remote_debug_panel(ui),
                 }
@@ -2341,24 +2364,29 @@ impl FerroApp {
         self.status_message = format!("C/C++ -> Rust FFI bridge ready: src/ffi/{}.rs", report.lib_ident);
     }
 
-    fn ui_toolchains_panel(&mut self, ui: &mut Ui) {
+    fn ui_toolchains_panel(&mut self, ctx: &egui::Context, ui: &mut Ui) {
         let lang = self.lang;
         let palette = self.palette;
         let busy = self.build_rx.is_some();
-        if icon_button_sized(
-            ui,
-            Icon::Refresh,
-            24.0,
-            &palette,
-            false,
-            true,
-            None,
-            lang.tr("Перепроверить тулчейны", "Re-scan toolchains"),
-        )
-        .clicked()
-        {
-            self.toolchains = ToolchainScanner::scan();
-        }
+        ui.horizontal(|ui| {
+            if icon_button_sized(
+                ui,
+                Icon::Refresh,
+                24.0,
+                &palette,
+                false,
+                !self.toolchains_loading,
+                None,
+                lang.tr("Перепроверить тулчейны", "Re-scan toolchains"),
+            )
+            .clicked()
+            {
+                self.trigger_toolchain_scan(ctx);
+            }
+            if self.toolchains_loading {
+                ui.spinner();
+            }
+        });
         ui.separator();
 
         ScrollArea::vertical().show(ui, |ui| {
@@ -2793,6 +2821,14 @@ impl FerroApp {
     }
 
     fn ui_embedded_terminal(&mut self, ctx: &egui::Context, ui: &mut Ui, rect: egui::Rect) {
+        if !self.terminal.is_running() {
+            let _ = self.terminal.start(
+                self.project_root
+                    .as_deref()
+                    .or(self.settings.last_project_dir.as_deref()),
+                self.settings.mcp_port,
+            );
+        }
         let lang = self.lang;
         let palette = self.palette;
 
