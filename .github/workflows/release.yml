@@ -53,32 +53,64 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --workspace
 
-      - name: Package Windows archive
+      - name: Package Windows binaries & bundle
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}"
+          New-Item -ItemType Directory -Path release-assets -Force | Out-Null
+          Copy-Item target\release\ferro-ide.exe release-assets\ferro-ide-windows-x86_64.exe
+          Copy-Item target\release\ferro.exe release-assets\ferro-windows-x86_64.exe
           $dir = "ferro-ide-$tag-${{ matrix.target }}"
           New-Item -ItemType Directory -Path $dir -Force | Out-Null
           Copy-Item target\release\ferro-ide.exe, target\release\ferro.exe, README.md, README.ru.md, PLUGINS.md, install.ps1, LICENSE-MIT, LICENSE-APACHE $dir
-          Compress-Archive -Path "$dir\*" -DestinationPath "$dir.zip" -Force
+          Compress-Archive -Path "$dir\*" -DestinationPath "release-assets\$dir.zip" -Force
 
-      - name: Package Linux archive
+      - name: Package Linux binaries & bundle
         if: runner.os == 'Linux'
         run: |
           TAG="${{ github.ref_name }}"
+          mkdir -p release-assets
+          cp target/release/ferro-ide release-assets/ferro-ide-linux-x86_64
+          cp target/release/ferro release-assets/ferro-linux-x86_64
+          chmod +x release-assets/ferro-ide-linux-x86_64 release-assets/ferro-linux-x86_64
           DIR="ferro-ide-${TAG}-${{ matrix.target }}"
           mkdir -p "${DIR}/packaging/linux"
           cp target/release/ferro-ide target/release/ferro README.md README.ru.md PLUGINS.md install.sh LICENSE-MIT LICENSE-APACHE "${DIR}/"
           cp packaging/linux/99-ferro-ide.rules "${DIR}/packaging/linux/"
           chmod +x "${DIR}/ferro-ide" "${DIR}/ferro" "${DIR}/install.sh"
-          tar -czf "${DIR}.tar.gz" "${DIR}"
+          tar -czf "release-assets/${DIR}.tar.gz" "${DIR}"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: release-assets/*
+
+  publish-release:
+    needs: build-release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Ensure Linux executables keep +x
+        run: |
+          chmod +x dist/ferro-ide-linux-x86_64 dist/ferro-linux-x86_64 install.sh
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
           name: "FerroIDE ${{ github.ref_name }}"
+          body_path: RELEASE_NOTES.md
           files: |
-            ferro-ide-*.zip
-            ferro-ide-*.tar.gz
+            dist/*
+            install.ps1
+            install.sh
+            packaging/linux/99-ferro-ide.rules

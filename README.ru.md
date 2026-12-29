@@ -12,7 +12,19 @@
 
 **Быстрая кроссплатформенная нативная IDE на Rust для разработки под Arduino, Raspberry Pi, ESP32 и STM32 — одновременно на Rust и C++, с встроенным MCP-сервером для нейросетей, встроенным ELF→UF2 прошивальщиком, плагинами и темами в стиле VS Code.**
 
+<br>
+
+![Рабочая область FerroIDE](docs/screenshots/workbench.png)
+
 </div>
+
+---
+
+## Скриншоты
+
+| Интерактивная распиновка и менеджер библиотек | Настройки с поиском, темами и горячими клавишами |
+| :---: | :---: |
+| ![Распиновка FerroIDE](docs/screenshots/pinout.png) | ![Настройки FerroIDE](docs/screenshots/settings.png) |
 
 ---
 
@@ -76,8 +88,18 @@
 
 ## Установка и сборка
 
-### Готовые сборки
-Скачайте готовый архив для **Windows (`x86_64`)** или **Linux (`x86_64`)** на странице [Releases](https://github.com/Jomart02/ferro-ide/releases).
+### Быстрая установка (без исходников и без Rust)
+Скачайте готовый исполняемый файл (`ferro-ide-windows-x86_64.exe` / `ferro-ide-linux-x86_64`) или архив на странице [Releases](https://github.com/Jomart02/ferro-ide/releases), либо установите одной командой:
+
+**Windows (PowerShell):**
+```powershell
+irm https://github.com/Jomart02/ferro-ide/releases/latest/download/install.ps1 | iex
+```
+
+**Linux (Bash):**
+```bash
+curl -fsSL https://github.com/Jomart02/ferro-ide/releases/latest/download/install.sh | bash
+```
 
 ### Сборка из исходников — Windows
 ```powershell

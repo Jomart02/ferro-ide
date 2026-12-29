@@ -1,20 +1,40 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# FerroIDE Linux Installer
-# Builds release binaries, installs to ~/.local/bin, and creates a desktop application entry.
+# FerroIDE Linux Installer (works with prebuilt release binaries, from source, OR standalone web install!)
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || pwd)"
 INSTALL_BIN="${HOME}/.local/bin"
 DESKTOP_DIR="${HOME}/.local/share/applications"
-
-echo "==> Building FerroIDE (release)..."
-cd "${REPO_ROOT}"
-cargo build --release --workspace
+VERSION="${FERRO_VERSION:-latest}"
 
 mkdir -p "${INSTALL_BIN}" "${DESKTOP_DIR}"
-install -m 755 "${REPO_ROOT}/target/release/ferro-ide" "${INSTALL_BIN}/ferro-ide"
-install -m 755 "${REPO_ROOT}/target/release/ferro" "${INSTALL_BIN}/ferro"
+
+if [[ -f "${SCRIPT_DIR}/ferro-ide" && -f "${SCRIPT_DIR}/ferro" ]]; then
+    echo "==> Installing prebuilt binaries from ${SCRIPT_DIR}..."
+    install -m 755 "${SCRIPT_DIR}/ferro-ide" "${INSTALL_BIN}/ferro-ide"
+    install -m 755 "${SCRIPT_DIR}/ferro" "${INSTALL_BIN}/ferro"
+elif [[ -f "${SCRIPT_DIR}/target/release/ferro-ide" && -f "${SCRIPT_DIR}/target/release/ferro" ]]; then
+    echo "==> Installing built binaries from target/release..."
+    install -m 755 "${SCRIPT_DIR}/target/release/ferro-ide" "${INSTALL_BIN}/ferro-ide"
+    install -m 755 "${SCRIPT_DIR}/target/release/ferro" "${INSTALL_BIN}/ferro"
+elif [[ -f "${SCRIPT_DIR}/crates/ferro-ide/Cargo.toml" ]]; then
+    echo "==> Building FerroIDE from source..."
+    cd "${SCRIPT_DIR}"
+    cargo build --release --workspace
+    install -m 755 "${SCRIPT_DIR}/target/release/ferro-ide" "${INSTALL_BIN}/ferro-ide"
+    install -m 755 "${SCRIPT_DIR}/target/release/ferro" "${INSTALL_BIN}/ferro"
+else
+    if [[ "${VERSION}" == "latest" ]]; then
+        BASE_URL="https://github.com/Jomart02/ferro-ide/releases/latest/download"
+    else
+        BASE_URL="https://github.com/Jomart02/ferro-ide/releases/download/${VERSION}"
+    fi
+    echo "==> Downloading FerroIDE prebuilt binaries (${VERSION})..."
+    curl -fsSL "${BASE_URL}/ferro-ide-linux-x86_64" -o "${INSTALL_BIN}/ferro-ide"
+    curl -fsSL "${BASE_URL}/ferro-linux-x86_64" -o "${INSTALL_BIN}/ferro"
+    chmod +x "${INSTALL_BIN}/ferro-ide" "${INSTALL_BIN}/ferro"
+fi
 
 cat > "${DESKTOP_DIR}/ferro-ide.desktop" <<EOF
 [Desktop Entry]
@@ -35,8 +55,14 @@ echo "    GUI : ${INSTALL_BIN}/ferro-ide"
 echo "    CLI : ${INSTALL_BIN}/ferro"
 echo "    App : ${DESKTOP_DIR}/ferro-ide.desktop"
 echo ""
-echo "==> Optional (recommended for USB flashing without sudo):"
-echo "    sudo cp ${REPO_ROOT}/packaging/linux/99-ferro-ide.rules /etc/udev/rules.d/"
-echo "    sudo udevadm control --reload-rules && sudo udevadm trigger"
-echo "    sudo usermod -aG dialout,plugdev \"\$USER\"   # (or 'uucp' on Arch Linux)"
-echo "    (Then log out and back in.)"
+if [[ -f "${SCRIPT_DIR}/packaging/linux/99-ferro-ide.rules" ]]; then
+    echo "==> Optional (non-root USB flashing on Linux):"
+    echo "    sudo cp ${SCRIPT_DIR}/packaging/linux/99-ferro-ide.rules /etc/udev/rules.d/"
+    echo "    sudo udevadm control --reload-rules && sudo udevadm trigger"
+    echo "    sudo usermod -aG dialout,plugdev \"\$USER\"   # Arch: sudo usermod -aG uucp \"\$USER\""
+else
+    echo "==> Optional (non-root USB flashing on Linux):"
+    echo "    curl -fsSL https://github.com/Jomart02/ferro-ide/releases/latest/download/99-ferro-ide.rules | sudo tee /etc/udev/rules.d/99-ferro-ide.rules >/dev/null"
+    echo "    sudo udevadm control --reload-rules && sudo udevadm trigger"
+    echo "    sudo usermod -aG dialout,plugdev \"\$USER\""
+fi

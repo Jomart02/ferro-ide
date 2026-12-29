@@ -12,7 +12,19 @@
 
 **A blazing-fast native cross-platform IDE written in Rust for Arduino, Raspberry Pi, ESP32, and STM32 — supporting both Rust and C++, with a built-in AI MCP Live Bridge, pure-Rust ELF-to-UF2 flashing, and VS Code-style themes & plugins.**
 
+<br>
+
+![FerroIDE Workbench](docs/screenshots/workbench.png)
+
 </div>
+
+---
+
+## Screenshots
+
+| Interactive Pinout Viewer & Library Manager | Searchable Multi-Page Settings & Hotkeys |
+| :---: | :---: |
+| ![FerroIDE Pinout Viewer](docs/screenshots/pinout.png) | ![FerroIDE Settings](docs/screenshots/settings.png) |
 
 ---
 
@@ -76,8 +88,18 @@
 
 ## Installation
 
-### Download Prebuilt Release
-Grab the latest prebuilt archive for **Windows (`x86_64`)** or **Linux (`x86_64`)** from the [Releases page](https://github.com/Jomart02/ferro-ide/releases).
+### Quick Install (No Source Code / No Rust Required)
+Download standalone executables (`ferro-ide-windows-x86_64.exe` / `ferro-ide-linux-x86_64`) or full bundles from the [Releases page](https://github.com/Jomart02/ferro-ide/releases), or install in one command:
+
+**Windows (PowerShell):**
+```powershell
+irm https://github.com/Jomart02/ferro-ide/releases/latest/download/install.ps1 | iex
+```
+
+**Linux (Bash):**
+```bash
+curl -fsSL https://github.com/Jomart02/ferro-ide/releases/latest/download/install.sh | bash
+```
 
 ### Build from Source — Windows
 ```powershell
