@@ -1,16 +1,19 @@
 mod app;
 mod highlight;
+mod pinout_ui;
+mod plotter_ui;
+mod theme_ui;
 
 use app::FerroApp;
-use egui::{Color32, FontData, FontDefinitions, FontFamily, Visuals};
+use egui::{FontData, FontDefinitions, FontFamily};
 use std::sync::Arc;
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("FerroIDE — Fast Rust & C++ Embedded Studio")
-            .with_inner_size([1360.0, 860.0])
-            .with_min_inner_size([920.0, 600.0]),
+            .with_inner_size([1440.0, 900.0])
+            .with_min_inner_size([960.0, 620.0]),
         ..Default::default()
     };
 
@@ -19,19 +22,9 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             configure_fonts(&cc.egui_ctx);
-            configure_theme(&cc.egui_ctx);
             Ok(Box::new(FerroApp::new(cc)))
         }),
     )
-}
-
-fn configure_theme(ctx: &egui::Context) {
-    let mut visuals = Visuals::dark();
-    visuals.panel_fill = Color32::from_rgb(20, 23, 29);
-    visuals.window_fill = Color32::from_rgb(24, 27, 34);
-    visuals.extreme_bg_color = Color32::from_rgb(15, 17, 22);
-    visuals.selection.bg_fill = Color32::from_rgb(72, 108, 168);
-    ctx.set_visuals(visuals);
 }
 
 /// Load system fonts (Windows Segoe UI & Consolas) for crisp Cyrillic & code rendering.

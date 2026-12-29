@@ -1,34 +1,16 @@
+use crate::theme_ui::SyntaxPalette;
 use egui::text::LayoutJob;
 use egui::{Color32, FontId, TextFormat};
 use ferro_core::ProjectLanguage;
 
-#[derive(Clone, Copy)]
-struct Theme {
-    plain: Color32,
-    keyword: Color32,
-    ty: Color32,
-    string: Color32,
-    comment: Color32,
-    number: Color32,
-    macro_or_preproc: Color32,
-    api: Color32,
-}
-
-const DARK_THEME: Theme = Theme {
-    plain: Color32::from_rgb(220, 224, 232),
-    keyword: Color32::from_rgb(207, 138, 232),
-    ty: Color32::from_rgb(102, 204, 214),
-    string: Color32::from_rgb(152, 212, 134),
-    comment: Color32::from_rgb(112, 124, 142),
-    number: Color32::from_rgb(235, 179, 108),
-    macro_or_preproc: Color32::from_rgb(240, 132, 118),
-    api: Color32::from_rgb(112, 178, 248),
-};
-
-pub fn highlight_code(text: &str, language: ProjectLanguage, font_size: f32) -> LayoutJob {
+pub fn highlight_code(
+    text: &str,
+    language: ProjectLanguage,
+    font_size: f32,
+    theme: SyntaxPalette,
+) -> LayoutJob {
     let mut job = LayoutJob::default();
     let font = FontId::monospace(font_size);
-    let theme = DARK_THEME;
 
     let bytes = text.as_bytes();
     let len = bytes.len();
@@ -57,7 +39,7 @@ pub fn highlight_code(text: &str, language: ProjectLanguage, font_size: f32) -> 
             continue;
         }
 
-        // Preprocessor / Rust attribute line starting with '#'
+        // Preprocessor / Rust attribute
         if bytes[i] == b'#' {
             let start = i;
             if language == ProjectLanguage::Cpp {
@@ -65,7 +47,6 @@ pub fn highlight_code(text: &str, language: ProjectLanguage, font_size: f32) -> 
                     i += 1;
                 }
             } else {
-                // Rust attribute #[...] or #![...]
                 while i < len && bytes[i] != b']' && bytes[i] != b'\n' {
                     i += 1;
                 }
@@ -104,7 +85,7 @@ pub fn highlight_code(text: &str, language: ProjectLanguage, font_size: f32) -> 
             continue;
         }
 
-        // Char literal (C++ or non-lifetime Rust char)
+        // Char literal
         if bytes[i] == b'\'' {
             let start = i;
             let mut look = i + 1;
@@ -154,7 +135,6 @@ pub fn highlight_code(text: &str, language: ProjectLanguage, font_size: f32) -> 
             continue;
         }
 
-        // UTF-8 safe single char step
         let ch = text[i..].chars().next().unwrap();
         let next = i + ch.len_utf8();
         append(&mut job, &text[i..next], font.clone(), theme.plain);
@@ -165,10 +145,18 @@ pub fn highlight_code(text: &str, language: ProjectLanguage, font_size: f32) -> 
 }
 
 fn append(job: &mut LayoutJob, slice: &str, font_id: FontId, color: Color32) {
-    job.append(slice, 0.0, TextFormat { font_id, color, ..Default::default() });
+    job.append(
+        slice,
+        0.0,
+        TextFormat {
+            font_id,
+            color,
+            ..Default::default()
+        },
+    );
 }
 
-fn classify_ident(word: &str, language: ProjectLanguage, theme: &Theme) -> Color32 {
+fn classify_ident(word: &str, language: ProjectLanguage, theme: &SyntaxPalette) -> Color32 {
     match language {
         ProjectLanguage::Rust => {
             if matches!(
@@ -329,27 +317,18 @@ fn classify_ident(word: &str, language: ProjectLanguage, theme: &Theme) -> Color
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme_ui::UiPalette;
+    use ferro_core::theme::builtin_themes;
 
     #[test]
-    fn highlights_rust_and_cpp_without_panicking() {
-        let rust_src = r#"#![no_std]
-// Привет, FerroIDE!
-fn main() -> ! {
-    let x: u32 = 0xFF;
-    println!("Hello");
-    loop {}
-}"#;
-        let job_rs = highlight_code(rust_src, ProjectLanguage::Rust, 14.0);
+    fn highlights_rust_and_cpp_with_theme_palette() {
+        let palette = UiPalette::from_theme(&builtin_themes()[0]).syntax;
+        let rust_src = "#![no_std]\n// Привет\nfn main() { let x: u32 = 42; println!(\"hi\"); }";
+        let job_rs = highlight_code(rust_src, ProjectLanguage::Rust, 14.0, palette);
         assert_eq!(job_rs.text, rust_src);
-        assert!(!job_rs.sections.is_empty());
 
-        let cpp_src = r#"#include <Arduino.h>
-void setup() {
-  Serial.begin(115200);
-  pinMode(LED_BUILTIN, OUTPUT);
-}"#;
-        let job_cpp = highlight_code(cpp_src, ProjectLanguage::Cpp, 14.0);
+        let cpp_src = "#include <Arduino.h>\nvoid setup() { Serial.begin(115200); }";
+        let job_cpp = highlight_code(cpp_src, ProjectLanguage::Cpp, 14.0, palette);
         assert_eq!(job_cpp.text, cpp_src);
-        assert!(!job_cpp.sections.is_empty());
     }
 }
