@@ -13,7 +13,7 @@
   - Auto-detects **BOOTSEL UF2 drives** (`RPI-RP2`, `RP2350`) for Raspberry Pi Pico & Pico 2.
 - **⚡ Dual Rust & C++ Build + Flash Engine:**
   - C++ (`.ino`/`.cpp`) via auto-discovered `arduino-cli` & `avrdude`.
-  - Rust Embedded via `cargo` + `avrdude` / **built-in pure-Rust ELF → UF2 converter** / `probe-rs` / `espflash`.
+  - Rust Embedded via `cargo` + `avrdude` (with automatic `avr-gcc` / `avrdude.conf` detection and **Arduino Nano Old Bootloader 57600 fallback**) / **built-in pure-Rust ELF → UF2 converter** / `probe-rs` / `espflash`.
   - Auto-releases & auto-reconnects Serial Monitor around flashing + clickable compiler diagnostics.
 - **📦 Universal Library Manager + C/C++ → Rust FFI Bridge:**
   - Install from **Arduino Registry**, **`crates.io`**, **`.zip` archives**, or **Git URLs** + 1-click `#include`/`use` insertion & **Library Examples** menu.
@@ -21,10 +21,11 @@
 - **🤖 Built-in MCP Server + Live IDE Bridge + ConPTY/PTY Terminal:**
   - Local MCP Bridge (`http://127.0.0.1:43117/mcp`) + `ferro mcp` stdio server (15 tools & 4 live resources) so AI agents (Antigravity, Claude Code, Cursor, Codex CLI) see the exact live editor, Serial output, diagnostics, and can flash hardware.
   - Native **ConPTY (Windows) / PTY (Linux)** embedded terminal with ANSI colors and `Ctrl+C`.
-- **🧠 Pro Workbench & Customization:**
-  - **LSP Client** (`rust-analyzer` & `clangd`), **Serial Monitor**, real-time **Serial Plotter**, interactive **Pinout Viewer**, and **Raspberry Pi SSH/SCP deploy**.
-  - **7 Color Themes** + custom `.json` themes + **VS Code-style Plugins (`ferro-plugin.json`)** + Command Palette (`Ctrl+Shift+P`).
-  - **Auto UI Language (EN / RU)** + Searchable multi-page Settings (`Ctrl+,`) with Apply/Save/Cancel, customizable panel visibility (with temporary reveal via search), and **22 rebindable hotkeys** (`F11` Fullscreen, `Alt+Up/Down`, `Ctrl+D`, `Ctrl+/`, `Ctrl+F/H`, `Ctrl+Shift+F`).
+- **🧠 Live C++ & Rust IntelliSense + Pro Workbench:**
+  - **Cursor-anchored IntelliSense popup** (`↑↓ / Tab / Enter / Esc`) with auto-trigger on `.`, `->`, `::`, `#include <`, Arduino C++ & Embedded Rust API completions, local symbol indexing, **signature hints**, plus live **LSP (`clangd` with auto `.clangd` for Arduino + `rust-analyzer`)**.
+  - **Serial Monitor**, real-time **Serial Plotter**, interactive **Pinout Viewer**, and **Raspberry Pi SSH/SCP deploy**.
+  - **Clean uniform-stroke icon set**, **7 Color Themes** + custom `.json` themes + **VS Code-style Plugins (`ferro-plugin.json`)** + Command Palette (`Ctrl+Shift+P`).
+  - **Auto UI Language (EN / RU)** + clean searchable multi-page Settings (`Ctrl+,`) with Apply/Save/Cancel, customizable panel visibility (with temporary reveal via search), and **22 rebindable hotkeys** (`F11` Fullscreen, `Alt+Up/Down`, `Ctrl+D`, `Ctrl+/`, `Ctrl+F/H`, `Ctrl+Shift+F`).
 
 ---
 
