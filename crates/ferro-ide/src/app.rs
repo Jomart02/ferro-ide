@@ -2189,10 +2189,12 @@ impl FerroApp {
         let lang = self.lang;
         let palette = self.palette;
 
+        let max_dock_h = (ctx.screen_rect().height() * 0.65).clamp(240.0, 560.0);
         egui::TopBottomPanel::bottom("bottom_dock")
             .resizable(true)
-            .default_height(245.0)
-            .min_height(145.0)
+            .default_height(235.0)
+            .min_height(130.0)
+            .max_height(max_dock_h)
             .show(ctx, |ui| {
                 // Icon-only bottom tab bar
                 ui.horizontal(|ui| {
@@ -3121,9 +3123,9 @@ impl eframe::App for FerroApp {
 
         self.ui_top_command_bar(ctx);
         self.ui_status_bar(ctx);
-        self.ui_bottom_dock(ctx);
         self.ui_activity_rail(ctx);
         self.ui_sidebar_drawer(ctx);
+        self.ui_bottom_dock(ctx);
         self.ui_code_editor(ctx);
         self.ui_command_palette(ctx);
 
