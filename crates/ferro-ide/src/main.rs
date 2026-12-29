@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod app_icon;
+mod editor_ops;
 mod highlight;
 mod icons;
 mod pinout_ui;
@@ -16,6 +18,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("FerroIDE — Fast Rust & C++ Embedded Studio")
+            .with_icon(Arc::new(app_icon::generate_app_icon()))
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([960.0, 620.0]),
         ..Default::default()

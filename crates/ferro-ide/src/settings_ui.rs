@@ -1,3 +1,4 @@
+use crate::editor_ops::capture_pressed_chord;
 use crate::icons::{icon_button_sized, toggle_switch, Icon};
 use crate::theme_ui::UiPalette;
 use egui::{
@@ -6,7 +7,8 @@ use egui::{
 };
 use ferro_core::serial::STANDARD_BAUD_RATES;
 use ferro_core::{
-    generate_mcp_client_config, AppSettings, ExtensionRegistry, LanguagePreference, UiLanguage,
+    generate_mcp_client_config, ActionId, AppSettings, ExtensionRegistry, LanguagePreference,
+    UiLanguage,
 };
 use std::path::PathBuf;
 
@@ -17,6 +19,7 @@ pub enum SettingsPage {
     Themes,
     Panels,
     Editor,
+    Hotkeys,
     Lsp,
     Hardware,
     SerialPlotter,
@@ -68,7 +71,14 @@ const PAGES: &[PageMeta] = &[
         ru: "Редактор",
         en: "Editor",
         is_child: false,
-        keywords: "редактор editor шрифт font размер size подсветка syntax",
+        keywords: "редактор editor шрифт font размер size подсветка syntax клавиши hotkeys",
+    },
+    PageMeta {
+        page: SettingsPage::Hotkeys,
+        ru: "Горячие клавиши",
+        en: "Keybindings",
+        is_child: true,
+        keywords: "горячие клавиши hotkeys keybindings shortcuts f11 fullscreen ctrl alt переместить строку дублировать поиск найти find replace",
     },
     PageMeta {
         page: SettingsPage::Lsp,
@@ -154,6 +164,7 @@ pub struct SettingsDialogState {
     pub search: String,
     pub new_plugin_id: String,
     pub mcp_port_text: String,
+    pub recording_hotkey: Option<ActionId>,
     /// Pending draft edited during a settings visit (`dpxrs-ws` model: nothing commits until Apply/Save).
     pub draft: AppSettings,
 }
@@ -166,6 +177,7 @@ impl SettingsDialogState {
             search: String::new(),
             new_plugin_id: "my-ferro-plugin".to_string(),
             mcp_port_text: current.mcp_port.to_string(),
+            recording_hotkey: None,
             draft: current.clone(),
         }
     }
@@ -215,7 +227,9 @@ fn page_has_edits(page: SettingsPage, draft: &AppSettings, live: &AppSettings) -
         SettingsPage::Editor => {
             (draft.editor_font_size - live.editor_font_size).abs() > f32::EPSILON
                 || draft.lsp_enabled != live.lsp_enabled
+                || draft.keybindings != live.keybindings
         }
+        SettingsPage::Hotkeys => draft.keybindings != live.keybindings,
         SettingsPage::Lsp => draft.lsp_enabled != live.lsp_enabled,
         SettingsPage::Hardware => {
             draft.default_baud != live.default_baud
@@ -859,6 +873,9 @@ fn show_page_content(
             );
             show_lsp_card(ui, &mut state.draft, lang, palette, &needle);
         }
+        SettingsPage::Hotkeys => {
+            show_hotkeys_card(ui, state, lang, palette, &needle);
+        }
         SettingsPage::Lsp => {
             show_lsp_card(ui, &mut state.draft, lang, palette, &needle);
         }
@@ -1325,6 +1342,122 @@ fn show_themes_card(
                 .small()
                 .color(palette.text_muted),
             );
+        },
+    );
+}
+
+fn show_hotkeys_card(
+    ui: &mut Ui,
+    state: &mut SettingsDialogState,
+    lang: UiLanguage,
+    palette: &UiPalette,
+    needle: &str,
+) {
+    // Capture key chord if recording is active
+    if let Some(target_action) = state.recording_hotkey {
+        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        if esc {
+            state.recording_hotkey = None;
+        } else if let Some(chord) = ui.input(capture_pressed_chord) {
+            state.draft.keybindings.set(target_action, chord);
+            state.recording_hotkey = None;
+        }
+    }
+
+    setting_card(
+        ui,
+        palette,
+        lang.tr(
+            "Горячие клавиши (нажмите на комбинацию для переназначения)",
+            "Keybindings (click a shortcut to record a new key combination)",
+        ),
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(lang.tr(
+                        "Поддерживаются F11 (полный экран), перестановка строк, дублирование, комментарии, поиск/замена и др.",
+                        "Supports F11 fullscreen, move/duplicate/delete/comment lines, find/replace, and all IDE actions.",
+                    ))
+                    .small()
+                    .color(palette.text_muted),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .small_button(lang.tr("Сбросить все", "Reset all"))
+                        .clicked()
+                    {
+                        state.draft.keybindings.reset_all();
+                        state.recording_hotkey = None;
+                    }
+                });
+            });
+            ui.separator();
+
+            let all = ActionId::all();
+            let total = all.len();
+            for (idx, &action) in all.iter().enumerate() {
+                let (ru, en) = action.label_ru_en();
+                let title = lang.tr(ru, en);
+                let chord = state.draft.keybindings.get(action);
+                let display = chord.display();
+                let is_rec = state.recording_hotkey == Some(action);
+                let customized = state.draft.keybindings.is_customized(action);
+
+                setting_row(
+                    ui,
+                    palette,
+                    needle,
+                    title,
+                    &format!(
+                        "{}: {}",
+                        lang.tr("По умолчанию", "Default"),
+                        action.default_shortcut().display()
+                    ),
+                    idx + 1 < total,
+                    |ui| {
+                        if customized
+                            && icon_button_sized(
+                                ui,
+                                Icon::Reset,
+                                24.0,
+                                palette,
+                                false,
+                                true,
+                                None,
+                                lang.tr("Сбросить по умолчанию", "Reset to default"),
+                            )
+                            .clicked()
+                        {
+                            state.draft.keybindings.reset(action);
+                        }
+
+                        let btn_text = if is_rec {
+                            RichText::new(lang.tr("Нажмите клавиши...", "Press keys..."))
+                                .strong()
+                                .color(Color32::from_rgb(16, 18, 22))
+                        } else {
+                            RichText::new(&display)
+                                .font(FontId::monospace(12.5))
+                                .color(if customized {
+                                    palette.accent
+                                } else {
+                                    palette.text_primary
+                                })
+                        };
+
+                        let btn = egui::Button::new(btn_text)
+                            .fill(if is_rec {
+                                palette.accent
+                            } else {
+                                palette.bg_editor
+                            })
+                            .min_size(Vec2::new(118.0, 26.0));
+                        if ui.add(btn).clicked() {
+                            state.recording_hotkey = if is_rec { None } else { Some(action) };
+                        }
+                    },
+                );
+            }
         },
     );
 }

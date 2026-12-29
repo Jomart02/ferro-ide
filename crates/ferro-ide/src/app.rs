@@ -1,3 +1,8 @@
+use crate::editor_ops::{
+    char_idx_of_line, chord_pressed, delete_line, duplicate_line, find_all_matches,
+    line_col_from_char_idx, move_line_down, move_line_up, replace_char_range,
+    search_project_files, toggle_line_comment, ProjectSearchHit,
+};
 use crate::highlight::highlight_code;
 use crate::icons::{brand_logo, icon_button, icon_button_sized, rail_button, Icon};
 use crate::pinout_ui::{show_pinout_viewer, PinoutBoard};
@@ -15,11 +20,11 @@ use ferro_core::{
     spawn_add_or_remove_rust_crate, spawn_build_or_flash, spawn_install_arduino_git,
     spawn_install_arduino_lib, spawn_install_arduino_zip, spawn_install_rust_git,
     spawn_probe_rs_rtt, spawn_rpi_ssh_deploy, spawn_toolchain_install,
-    spawn_update_arduino_lib_index, AppSettings, BoardFamily, BuildRequest, CompilerDiagnostic,
-    DetectedDevice, DeviceConfidence, DeviceConnection, DeviceScanner, DiagnosticParser,
-    DiagnosticSeverity, EmbeddedTerminal, ExtensionRegistry, IdeCommand, IdeLiveState,
-    LanguagePreference, LineEnding, LspClient, LspCompletionItem, LspEvent, McpBridgeServer,
-    OpenTabSummary, PackageItem, PlotterBuffer, ProjectLanguage, RunnerEvent,
+    spawn_update_arduino_lib_index, ActionId, AnsiColor, AppSettings, BoardFamily, BuildRequest,
+    CompilerDiagnostic, DetectedDevice, DeviceConfidence, DeviceConnection, DeviceScanner,
+    DiagnosticParser, DiagnosticSeverity, EmbeddedTerminal, ExtensionRegistry, IdeCommand,
+    IdeLiveState, LanguagePreference, LineEnding, LspClient, LspCompletionItem, LspEvent,
+    McpBridgeServer, OpenTabSummary, PackageItem, PlotterBuffer, ProjectLanguage, RunnerEvent,
     RustZipImportOutcome, SerialDirection, SerialMonitor, SerialSnapshotLine, TaskRunner, ToolKind,
     ToolchainInstallAction, ToolchainReport, ToolchainScanner, UiLanguage,
 };
@@ -155,9 +160,23 @@ pub struct FerroApp {
     // Remote / Debug
     probe_chip: String,
 
-    // Command Palette & UI Layout
+    // Command Palette, Find/Replace, Project Search, Examples & UI Layout
     show_command_palette: bool,
     palette_query: String,
+    is_fullscreen: bool,
+    editor_cursor_char: usize,
+    pending_cursor_char: Option<usize>,
+    show_find_bar: bool,
+    show_replace_row: bool,
+    find_query: String,
+    replace_query: String,
+    find_case_sensitive: bool,
+    find_match_idx: usize,
+    show_project_search: bool,
+    project_search_query: String,
+    project_search_hits: Vec<ProjectSearchHit>,
+    installed_arduino_libs: Vec<PackageItem>,
+    examples_rx: Option<mpsc::Receiver<Vec<PackageItem>>>,
     sidebar_open: bool,
     sidebar_tab: SidebarTab,
     temp_sidebar_tab: Option<SidebarTab>,
@@ -278,6 +297,20 @@ impl FerroApp {
             probe_chip: "RP2040".to_string(),
             show_command_palette: false,
             palette_query: String::new(),
+            is_fullscreen: false,
+            editor_cursor_char: 0,
+            pending_cursor_char: None,
+            show_find_bar: false,
+            show_replace_row: false,
+            find_query: String::new(),
+            replace_query: String::new(),
+            find_case_sensitive: false,
+            find_match_idx: 0,
+            show_project_search: false,
+            project_search_query: String::new(),
+            project_search_hits: Vec::new(),
+            installed_arduino_libs: Vec::new(),
+            examples_rx: None,
             sidebar_open: true,
             sidebar_tab: SidebarTab::Devices,
             temp_sidebar_tab: None,
@@ -718,9 +751,26 @@ impl FerroApp {
         // 0. Poll async toolchain scanner & auto-select first detected device when background scan completes
         if let Some(rx) = &self.toolchain_scan_rx {
             if let Ok(report) = rx.try_recv() {
+                let cli_path = report.path_of(ToolKind::ArduinoCli).map(Path::to_path_buf);
                 self.toolchains = report;
                 self.toolchain_scan_rx = None;
                 self.toolchains_loading = false;
+                // Background-load installed Arduino libraries & their Examples (zero startup lag!)
+                if let Some(cli) = cli_path {
+                    let (etx, erx) = mpsc::channel();
+                    self.examples_rx = Some(erx);
+                    thread::spawn(move || {
+                        if let Ok(libs) = list_installed_arduino_libs(&cli) {
+                            let _ = etx.send(libs);
+                        }
+                    });
+                }
+            }
+        }
+        if let Some(rx) = &self.examples_rx {
+            if let Ok(libs) = rx.try_recv() {
+                self.installed_arduino_libs = libs;
+                self.examples_rx = None;
             }
         }
         if self.selected_device_idx.is_none() {
@@ -1325,13 +1375,28 @@ impl FerroApp {
                     if new_btn.clicked() {
                         ui.memory_mut(|m| m.toggle_popup(popup_id));
                     }
+                    let installed_examples: Vec<(String, PathBuf)> = self
+                        .installed_arduino_libs
+                        .iter()
+                        .flat_map(|lib| {
+                            lib.examples.iter().map(move |ex| {
+                                let ex_name = ex
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| "Example".into());
+                                (format!("{} / {}", lib.name, ex_name), ex.clone())
+                            })
+                        })
+                        .collect();
+                    let mut open_example_dir: Option<PathBuf> = None;
+
                     egui::popup_below_widget(
                         ui,
                         popup_id,
                         &new_btn,
                         egui::PopupCloseBehavior::CloseOnClick,
                         |ui| {
-                            ui.set_min_width(250.0);
+                            ui.set_min_width(270.0);
                             ui.label(RichText::new(lang.tr("Открыть в редакторе:", "Open in tab:")).small().weak());
                             for tpl in builtin_templates() {
                                 if ui.button(tpl.name).clicked() {
@@ -1345,8 +1410,26 @@ impl FerroApp {
                                     self.load_template_in_editor(tpl.id, true);
                                 }
                             }
+                            if !installed_examples.is_empty() {
+                                ui.separator();
+                                ui.label(
+                                    RichText::new(lang.tr("Примеры библиотек (Arduino):", "Library Examples:"))
+                                        .small()
+                                        .color(palette.accent),
+                                );
+                                ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                                    for (title, dir) in &installed_examples {
+                                        if ui.button(title).clicked() {
+                                            open_example_dir = Some(dir.clone());
+                                        }
+                                    }
+                                });
+                            }
                         },
                     );
+                    if let Some(ex_dir) = open_example_dir {
+                        self.open_example_sketch(&ex_dir);
+                    }
 
                     if icon_button_sized(
                         ui,
@@ -2869,6 +2952,20 @@ impl FerroApp {
         }
         if icon_button_sized(
             &mut top_ui,
+            Icon::Stop,
+            26.0,
+            &palette,
+            false,
+            true,
+            Some(Color32::from_rgb(245, 115, 110)),
+            lang.tr("Отправить Ctrl+C (прервать процесс)", "Send Ctrl+C (interrupt process)"),
+        )
+        .clicked()
+        {
+            let _ = self.terminal.send_ctrl_c();
+        }
+        if icon_button_sized(
+            &mut top_ui,
             Icon::Trash,
             26.0,
             &palette,
@@ -2909,6 +3006,10 @@ impl FerroApp {
             .weak(),
         );
 
+        let cols = ((log_rect.width() / 7.5).floor() as u16).clamp(40, 240);
+        let rows = ((log_rect.height() / 16.5).floor() as u16).clamp(8, 80);
+        self.terminal.resize(cols, rows);
+
         ui.painter().rect_filled(log_rect, CornerRadius::same(4), palette.bg_editor);
         ui.painter().rect_stroke(
             log_rect,
@@ -2916,7 +3017,7 @@ impl FerroApp {
             Stroke::new(1.0_f32, palette.border),
             egui::StrokeKind::Inside,
         );
-        let lines = self.terminal.snapshot_lines();
+        let lines = self.terminal.snapshot_styled_lines();
         let mut log_ui = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(log_rect.shrink2(Vec2::new(8.0, 4.0)))
@@ -2928,16 +3029,20 @@ impl FerroApp {
             .stick_to_bottom(true)
             .show(&mut log_ui, |ui| {
                 for line in &lines {
-                    let color = if line.starts_with("$ ") {
-                        palette.accent
-                    } else if line.starts_with("[err]") {
-                        Color32::from_rgb(245, 115, 110)
-                    } else if line.starts_with("[FerroIDE") {
-                        Color32::from_rgb(100, 215, 145)
-                    } else {
-                        palette.text_primary
-                    };
-                    ui.label(RichText::new(line).font(FontId::monospace(12.5)).color(color));
+                    let mut job = egui::text::LayoutJob::default();
+                    for span in &line.spans {
+                        let color = ansi_to_color32(span.fg, palette.text_primary);
+                        job.append(
+                            &span.text,
+                            0.0,
+                            egui::TextFormat {
+                                font_id: FontId::monospace(12.5),
+                                color,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    ui.label(job);
                 }
             });
 
@@ -3345,6 +3450,13 @@ impl FerroApp {
                     let lang_badge = self.active_language().label();
                     ui.label(RichText::new(lang_badge).small().strong().color(palette.accent));
                     ui.separator();
+                    let (ln, col) = self
+                        .tabs
+                        .get(self.active_tab)
+                        .map(|t| line_col_from_char_idx(&t.content, self.editor_cursor_char))
+                        .unwrap_or((1, 1));
+                    ui.label(RichText::new(format!("Ln {}, Col {}", ln, col)).small().weak());
+                    ui.separator();
                     ui.label(RichText::new(&self.status_message).small().weak());
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3527,6 +3639,118 @@ impl FerroApp {
             }
             ui.separator();
 
+            // Find & Replace Bar (Ctrl+F / Ctrl+H)
+            if self.show_find_bar {
+                let matches = self
+                    .tabs
+                    .get(self.active_tab)
+                    .map(|t| find_all_matches(&t.content, &self.find_query, self.find_case_sensitive))
+                    .unwrap_or_default();
+                let match_count = matches.len();
+                if match_count > 0 && self.find_match_idx >= match_count {
+                    self.find_match_idx = 0;
+                }
+
+                let mut jump_to_match: Option<(usize, usize)> = None;
+                let mut do_replace_one = false;
+                let mut do_replace_all = false;
+
+                egui::Frame::NONE
+                    .fill(palette.bg_card)
+                    .stroke(Stroke::new(1.0_f32, palette.border))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let r = ui.add(
+                                TextEdit::singleline(&mut self.find_query)
+                                    .desired_width(210.0)
+                                    .hint_text(lang.tr("Найти в файле...", "Find in file...")),
+                            );
+                            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            ui.label(
+                                RichText::new(if match_count == 0 {
+                                    "0/0".into()
+                                } else {
+                                    format!("{}/{}", self.find_match_idx + 1, match_count)
+                                })
+                                .small()
+                                .weak(),
+                            );
+                            if ui.small_button("▲").clicked() && match_count > 0 {
+                                self.find_match_idx = if self.find_match_idx == 0 {
+                                    match_count - 1
+                                } else {
+                                    self.find_match_idx - 1
+                                };
+                                jump_to_match = Some(matches[self.find_match_idx]);
+                            }
+                            if (ui.small_button("▼").clicked() || enter) && match_count > 0 {
+                                self.find_match_idx = (self.find_match_idx + 1) % match_count;
+                                jump_to_match = Some(matches[self.find_match_idx]);
+                            }
+                            ui.toggle_value(&mut self.find_case_sensitive, "Aa")
+                                .on_hover_text(lang.tr("Учитывать регистр", "Match case"));
+                            ui.toggle_value(&mut self.show_replace_row, "⇄")
+                                .on_hover_text(lang.tr("Показать замену (Ctrl+H)", "Toggle replace (Ctrl+H)"));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if icon_button_sized(ui, Icon::Close, 22.0, &palette, false, true, None, "Esc")
+                                    .clicked()
+                                {
+                                    self.show_find_bar = false;
+                                }
+                            });
+                        });
+
+                        if self.show_replace_row {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    TextEdit::singleline(&mut self.replace_query)
+                                        .desired_width(210.0)
+                                        .hint_text(lang.tr("Заменить на...", "Replace with...")),
+                                );
+                                if ui.small_button(lang.tr("Заменить", "Replace")).clicked()
+                                    && match_count > 0
+                                {
+                                    do_replace_one = true;
+                                }
+                                if ui.small_button(lang.tr("Все", "All")).clicked() && match_count > 0
+                                {
+                                    do_replace_all = true;
+                                }
+                            });
+                        }
+                    });
+                ui.add_space(4.0);
+
+                if let Some((start_c, _)) = jump_to_match {
+                    self.pending_cursor_char = Some(start_c);
+                    if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                        let (ln, _) = line_col_from_char_idx(&tab.content, start_c);
+                        tab.highlighted_line = Some(ln);
+                    }
+                }
+                if do_replace_one && match_count > 0 {
+                    let (s, e) = matches[self.find_match_idx];
+                    if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                        tab.content = replace_char_range(&tab.content, s, e, &self.replace_query);
+                        tab.dirty = true;
+                        self.pending_cursor_char = Some(s + self.replace_query.chars().count());
+                    }
+                }
+                if do_replace_all && !self.find_query.is_empty() {
+                    if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                        let mut updated = tab.content.clone();
+                        for &(s, e) in matches.iter().rev() {
+                            updated = replace_char_range(&updated, s, e, &self.replace_query);
+                        }
+                        tab.content = updated;
+                        tab.dirty = true;
+                    }
+                }
+            }
+
             // LSP completions bar
             if self.show_completions && !self.lsp_completions.is_empty() {
                 let mut picked: Option<String> = None;
@@ -3572,6 +3796,9 @@ impl FerroApp {
             }
 
             let avail_rows = ((ui.available_height() / (font_size * 1.35)).floor() as usize).max(24);
+            let editor_id = egui::Id::new(("ferro_code_edit", self.active_tab));
+            let pending_cursor = self.pending_cursor_char.take();
+
             ScrollArea::both()
                 .id_salt("code_editor_scroll")
                 .show(ui, |ui| {
@@ -3588,22 +3815,256 @@ impl FerroApp {
                             let job = highlight_code(text, code_lang, font_size, syntax_palette);
                             ui.fonts(|f| f.layout_job(job))
                         };
-                        let resp = ui.add(
-                            TextEdit::multiline(&mut tab.content)
-                                .font(FontId::monospace(font_size))
-                                .code_editor()
-                                .desired_rows(avail_rows)
-                                .desired_width(f32::INFINITY)
-                                .lock_focus(true)
-                                .layouter(&mut layouter),
-                        );
-                        if resp.changed() {
+                        let mut output = TextEdit::multiline(&mut tab.content)
+                            .id(editor_id)
+                            .font(FontId::monospace(font_size))
+                            .code_editor()
+                            .desired_rows(avail_rows)
+                            .desired_width(f32::INFINITY)
+                            .lock_focus(true)
+                            .layouter(&mut layouter)
+                            .show(ui);
+
+                        if let Some(target_char) = pending_cursor {
+                            let ccursor = egui::text::CCursor::new(target_char);
+                            output
+                                .state
+                                .cursor
+                                .set_char_range(Some(egui::text::CCursorRange::one(ccursor)));
+                            output.state.store(ui.ctx(), output.response.id);
+                            output.response.request_focus();
+                            self.editor_cursor_char = target_char;
+                        } else if let Some(range) = output.cursor_range {
+                            self.editor_cursor_char = range.primary.ccursor.index;
+                        }
+
+                        if output.response.changed() {
                             tab.dirty = true;
                             tab.highlighted_line = None;
                         }
                     });
                 });
         });
+    }
+
+    fn ui_project_search_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_project_search {
+            return;
+        }
+        let lang = self.lang;
+        let mut open = self.show_project_search;
+        let mut jump_target: Option<(PathBuf, usize)> = None;
+
+        egui::Window::new(lang.tr("Поиск по проекту (Ctrl+Shift+F)", "Find in Project (Ctrl+Shift+F)"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(620.0)
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 64.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        TextEdit::singleline(&mut self.project_search_query)
+                            .desired_width((ui.available_width() - 40.0).max(200.0))
+                            .hint_text(lang.tr("Текст для поиска во всех файлах проекта...", "Search across all project files...")),
+                    );
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if icon_button_sized(
+                        ui,
+                        Icon::Search,
+                        26.0,
+                        &self.palette,
+                        false,
+                        true,
+                        Some(self.palette.accent),
+                        lang.tr("Искать", "Search"),
+                    )
+                    .clicked()
+                        || enter
+                    {
+                        self.project_search_hits = search_project_files(
+                            &self.project_files,
+                            &self.project_search_query,
+                            self.find_case_sensitive,
+                        );
+                    }
+                });
+                ui.separator();
+                ui.label(
+                    RichText::new(format!(
+                        "{}: {}",
+                        lang.tr("Найдено совпадений", "Matches"),
+                        self.project_search_hits.len()
+                    ))
+                    .small()
+                    .weak(),
+                );
+                ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+                    let root = self.project_root.clone();
+                    for hit in &self.project_search_hits {
+                        let rel = root
+                            .as_ref()
+                            .and_then(|r| hit.file.strip_prefix(r).ok())
+                            .unwrap_or(&hit.file)
+                            .display()
+                            .to_string();
+                        if ui
+                            .selectable_label(
+                                false,
+                                RichText::new(format!("{}:{}  —  {}", rel, hit.line, hit.preview))
+                                    .font(FontId::monospace(12.0)),
+                            )
+                            .clicked()
+                        {
+                            jump_target = Some((hit.file.clone(), hit.line));
+                        }
+                    }
+                });
+            });
+
+        self.show_project_search = open;
+        if let Some((path, line)) = jump_target {
+            self.open_file_in_tab(&path);
+            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                tab.highlighted_line = Some(line);
+                self.pending_cursor_char = Some(char_idx_of_line(&tab.content, line));
+            }
+            self.show_project_search = false;
+        }
+    }
+
+    fn open_example_sketch(&mut self, dir: &Path) {
+        self.set_project_root(dir.to_path_buf());
+        if let Some(ino) = self
+            .project_files
+            .iter()
+            .find(|p| {
+                matches!(
+                    p.extension().and_then(|e| e.to_str()),
+                    Some("ino") | Some("cpp") | Some("rs")
+                )
+            })
+            .cloned()
+        {
+            self.open_file_in_tab(&ino);
+        }
+    }
+
+    fn apply_editor_line_op(&mut self, op: fn(&str, usize) -> (String, usize)) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            let (new_text, new_cursor) = op(&tab.content, self.editor_cursor_char);
+            tab.content = new_text;
+            tab.dirty = true;
+            self.pending_cursor_char = Some(new_cursor);
+        }
+    }
+
+    fn dispatch_hotkeys(&mut self, ctx: &egui::Context) {
+        // Don't intercept shortcuts while recording a new hotkey in Settings!
+        if self.settings_dialog.open && self.settings_dialog.recording_hotkey.is_some() {
+            return;
+        }
+
+        let kb = self.settings.keybindings.clone();
+        let triggered: Option<ActionId> = ctx.input(|input| {
+            if input.key_pressed(egui::Key::F1) {
+                return Some(ActionId::CommandPalette);
+            }
+            for &action in ActionId::all() {
+                if chord_pressed(input, &kb.get(action)) {
+                    return Some(action);
+                }
+            }
+            None
+        });
+
+        let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        if esc {
+            self.show_command_palette = false;
+            self.show_completions = false;
+            self.show_find_bar = false;
+            self.show_project_search = false;
+            self.settings_dialog.open = false;
+        }
+
+        let Some(action) = triggered else {
+            return;
+        };
+
+        match action {
+            ActionId::SaveFile => self.save_active_tab(),
+            ActionId::FindInFile => {
+                self.show_find_bar = true;
+                self.show_replace_row = false;
+            }
+            ActionId::ReplaceInFile => {
+                self.show_find_bar = true;
+                self.show_replace_row = true;
+            }
+            ActionId::FindInProject => {
+                self.show_project_search = true;
+            }
+            ActionId::CommandPalette => {
+                self.show_command_palette = !self.show_command_palette;
+                self.palette_query.clear();
+            }
+            ActionId::OpenSettings => {
+                self.settings_dialog.toggle_with(&self.settings);
+            }
+            ActionId::ToggleFullscreen => {
+                self.is_fullscreen = !self.is_fullscreen;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.is_fullscreen));
+            }
+            ActionId::VerifyProject => self.trigger_verify_or_upload(false),
+            ActionId::UploadFlash => self.trigger_verify_or_upload(true),
+            ActionId::ToggleSidebar => {
+                self.sidebar_open = !self.sidebar_open;
+                if !self.sidebar_open {
+                    self.temp_sidebar_tab = None;
+                }
+            }
+            ActionId::ToggleBottomDock => {
+                self.bottom_open = !self.bottom_open;
+                if !self.bottom_open {
+                    self.temp_bottom_tab = None;
+                }
+            }
+            ActionId::ToggleTerminal => {
+                if self.bottom_open && self.bottom_tab == BottomTab::Terminal {
+                    self.bottom_open = false;
+                    self.temp_bottom_tab = None;
+                } else {
+                    self.activate_bottom_tab(BottomTab::Terminal);
+                }
+            }
+            ActionId::LspComplete => self.request_lsp_completions(),
+            ActionId::DuplicateLine => self.apply_editor_line_op(duplicate_line),
+            ActionId::DeleteLine => self.apply_editor_line_op(delete_line),
+            ActionId::MoveLineUp => self.apply_editor_line_op(move_line_up),
+            ActionId::MoveLineDown => self.apply_editor_line_op(move_line_down),
+            ActionId::ToggleComment => self.apply_editor_line_op(toggle_line_comment),
+            ActionId::CloseTab => {
+                if self.tabs.len() > 1 {
+                    self.tabs.remove(self.active_tab);
+                    if self.active_tab >= self.tabs.len() {
+                        self.active_tab = self.tabs.len().saturating_sub(1);
+                    }
+                }
+            }
+            ActionId::NextTab => {
+                if self.tabs.len() > 1 {
+                    self.active_tab = (self.active_tab + 1) % self.tabs.len();
+                }
+            }
+            ActionId::ZoomIn => {
+                self.settings.editor_font_size = (self.settings.editor_font_size + 1.0).min(24.0);
+                let _ = self.settings.save();
+            }
+            ActionId::ZoomOut => {
+                self.settings.editor_font_size = (self.settings.editor_font_size - 1.0).max(10.0);
+                let _ = self.settings.save();
+            }
+        }
     }
 
     fn ui_command_palette(&mut self, ctx: &egui::Context) {
@@ -3786,34 +4247,7 @@ impl eframe::App for FerroApp {
             ctx.request_repaint_after(Duration::from_millis(80));
         }
 
-        let (save, palette_key, settings_key, lsp_key, esc) = ctx.input(|i| {
-            (
-                i.modifiers.ctrl && i.key_pressed(egui::Key::S),
-                (i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::P))
-                    || i.key_pressed(egui::Key::F1),
-                i.modifiers.ctrl && i.key_pressed(egui::Key::Comma),
-                i.modifiers.ctrl && i.key_pressed(egui::Key::Space),
-                i.key_pressed(egui::Key::Escape),
-            )
-        });
-        if save {
-            self.save_active_tab();
-        }
-        if palette_key {
-            self.show_command_palette = !self.show_command_palette;
-            self.palette_query.clear();
-        }
-        if settings_key {
-            self.settings_dialog.toggle_with(&self.settings);
-        }
-        if lsp_key {
-            self.request_lsp_completions();
-        }
-        if esc {
-            self.show_command_palette = false;
-            self.show_completions = false;
-            self.settings_dialog.open = false;
-        }
+        self.dispatch_hotkeys(ctx);
 
         self.ui_top_command_bar(ctx);
         self.ui_status_bar(ctx);
@@ -3822,6 +4256,7 @@ impl eframe::App for FerroApp {
         self.ui_bottom_dock(ctx);
         self.ui_code_editor(ctx);
         self.ui_command_palette(ctx);
+        self.ui_project_search_modal(ctx);
 
         // Render `dpxrs-ws`-style searchable multi-page Settings view on top (Apply / Save / Cancel)
         let mcp_running = self.mcp_bridge.is_some();
@@ -3886,6 +4321,28 @@ impl eframe::App for FerroApp {
         if let Some(p) = actions.open_file {
             self.open_file_in_tab(&p);
         }
+    }
+}
+
+fn ansi_to_color32(c: AnsiColor, default_fg: Color32) -> Color32 {
+    match c {
+        AnsiColor::Default => default_fg,
+        AnsiColor::Black => Color32::from_rgb(70, 75, 85),
+        AnsiColor::Red => Color32::from_rgb(235, 95, 95),
+        AnsiColor::Green => Color32::from_rgb(100, 215, 130),
+        AnsiColor::Yellow => Color32::from_rgb(235, 200, 95),
+        AnsiColor::Blue => Color32::from_rgb(95, 165, 245),
+        AnsiColor::Magenta => Color32::from_rgb(205, 130, 235),
+        AnsiColor::Cyan => Color32::from_rgb(90, 210, 225),
+        AnsiColor::White => Color32::from_rgb(225, 230, 238),
+        AnsiColor::BrightBlack => Color32::from_rgb(125, 135, 150),
+        AnsiColor::BrightRed => Color32::from_rgb(255, 125, 125),
+        AnsiColor::BrightGreen => Color32::from_rgb(130, 240, 155),
+        AnsiColor::BrightYellow => Color32::from_rgb(255, 225, 120),
+        AnsiColor::BrightBlue => Color32::from_rgb(130, 195, 255),
+        AnsiColor::BrightMagenta => Color32::from_rgb(230, 160, 255),
+        AnsiColor::BrightCyan => Color32::from_rgb(130, 235, 245),
+        AnsiColor::BrightWhite => Color32::WHITE,
     }
 }
 
