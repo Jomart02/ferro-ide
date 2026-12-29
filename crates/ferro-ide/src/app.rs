@@ -1528,7 +1528,9 @@ impl FerroApp {
             .resizable(true)
             .default_width(275.0)
             .min_width(205.0)
+            .max_width(480.0)
             .show(ctx, |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                 let heading = match self.sidebar_tab {
                     SidebarTab::Devices => lang.tr("УСТРОЙСТВА", "DEVICES"),
                     SidebarTab::Files => lang.tr("ФАЙЛЫ ПРОЕКТА", "EXPLORER"),
@@ -1761,10 +1763,11 @@ impl FerroApp {
             });
         });
 
+        let search_w = (ui.available_width() - 54.0).clamp(80.0, 410.0);
         ui.horizontal(|ui| {
             let resp = ui.add(
                 TextEdit::singleline(&mut self.lib_query)
-                    .desired_width((ui.available_width() - 36.0).max(120.0))
+                    .desired_width(search_w)
                     .hint_text(match self.lib_tab {
                         LibManagerTab::CppArduino => "Servo, Wire, NeoPixel...",
                         LibManagerTab::RustCrates => "embedded-hal, embassy-rp...",
@@ -2917,6 +2920,7 @@ impl FerroApp {
                 }
             }
 
+            let avail_rows = ((ui.available_height() / (font_size * 1.35)).floor() as usize).max(24);
             ScrollArea::both()
                 .id_salt("code_editor_scroll")
                 .show(ui, |ui| {
@@ -2937,7 +2941,7 @@ impl FerroApp {
                             TextEdit::multiline(&mut tab.content)
                                 .font(FontId::monospace(font_size))
                                 .code_editor()
-                                .desired_rows(34)
+                                .desired_rows(avail_rows)
                                 .desired_width(f32::INFINITY)
                                 .lock_focus(true)
                                 .layouter(&mut layouter),
