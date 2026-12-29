@@ -5,6 +5,7 @@ pub mod diagnostics;
 pub mod extensions;
 pub mod ffi_bridge;
 pub mod i18n;
+pub mod keybindings;
 pub mod lsp;
 pub mod mcp;
 pub mod packages;
@@ -27,6 +28,7 @@ pub use extensions::{
 };
 pub use ffi_bridge::{bridge_cpp_dir_to_rust, bridge_cpp_zip_to_rust, BridgeReport};
 pub use i18n::{detect_system_language, LanguagePreference, UiLanguage};
+pub use keybindings::{ActionId, KeyChord, KeybindingsConfig};
 pub use lsp::{LspClient, LspCompletionItem, LspEvent};
 pub use mcp::{
     generate_mcp_client_config, handle_mcp_rpc, run_stdio_mcp_server, IdeCommand, IdeLiveState,
@@ -45,6 +47,6 @@ pub use project::{ProjectLanguage, ProjectTemplate, RunnerEvent, TaskRunner};
 pub use remote::{spawn_probe_rs_rtt, spawn_rpi_ssh_deploy};
 pub use serial::{LineEnding, SerialDirection, SerialEntry, SerialMonitor};
 pub use settings::{AppSettings, SshProfile, UiPanelsConfig};
-pub use terminal::EmbeddedTerminal;
+pub use terminal::{AnsiColor, EmbeddedTerminal, StyledSpan, TerminalLine};
 pub use theme::{parse_hex_rgb, ThemeColors, ThemeDefinition};
 pub use toolchain::{ToolInfo, ToolKind, ToolchainReport, ToolchainScanner};

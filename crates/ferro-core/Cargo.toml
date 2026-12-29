@@ -15,3 +15,4 @@ sys-locale.workspace = true
 dirs.workspace = true
 ureq.workspace = true
 zip.workspace = true
+portable-pty.workspace = true

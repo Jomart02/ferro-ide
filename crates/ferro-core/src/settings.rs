@@ -1,4 +1,5 @@
 use crate::i18n::LanguagePreference;
+use crate::keybindings::KeybindingsConfig;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -80,6 +81,7 @@ pub struct AppSettings {
     pub mcp_port: u16,
     pub settings_expanded: bool,
     pub panels: UiPanelsConfig,
+    pub keybindings: KeybindingsConfig,
     pub last_project_dir: Option<PathBuf>,
     pub disabled_plugins: Vec<String>,
     pub ssh_profiles: Vec<SshProfile>,
@@ -99,6 +101,7 @@ impl Default for AppSettings {
             mcp_port: 43117,
             settings_expanded: false,
             panels: UiPanelsConfig::default(),
+            keybindings: KeybindingsConfig::default(),
             last_project_dir: None,
             disabled_plugins: Vec::new(),
             ssh_profiles: vec![SshProfile::default()],

@@ -28,6 +28,8 @@ pub struct PackageItem {
     #[serde(default)]
     pub includes: Vec<String>,
     #[serde(default)]
+    pub examples: Vec<PathBuf>,
+    #[serde(default)]
     pub rust_equivalent: Option<String>,
 }
 
@@ -161,6 +163,7 @@ pub fn search_rust_crates(query: &str) -> Result<Vec<PackageItem>, String> {
                     source: PackageSource::RustCrate,
                     install_dir: None,
                     includes: vec![mod_name],
+                    examples: Vec::new(),
                     rust_equivalent: None,
                 });
             }
@@ -226,6 +229,7 @@ pub fn search_arduino_libs(arduino_cli: &Path, query: &str) -> Result<Vec<Packag
                     source: PackageSource::ArduinoLib,
                     install_dir: None,
                     includes,
+                    examples: Vec::new(),
                     rust_equivalent,
                 });
             }
@@ -278,6 +282,16 @@ pub fn list_installed_arduino_libs(arduino_cli: &Path) -> Result<Vec<PackageItem
                 })
                 .unwrap_or_default();
 
+            let examples = lib
+                .get("examples")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(PathBuf::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+
             if !name.is_empty() {
                 let rust_equivalent = suggest_rust_equivalent(&name).map(ToOwned::to_owned);
                 items.push(PackageItem {
@@ -289,6 +303,7 @@ pub fn list_installed_arduino_libs(arduino_cli: &Path) -> Result<Vec<PackageItem
                     source: PackageSource::ArduinoLib,
                     install_dir,
                     includes,
+                    examples,
                     rust_equivalent,
                 });
             }
@@ -321,6 +336,7 @@ pub fn list_project_rust_deps(project_dir: &Path) -> Vec<PackageItem> {
                         installed: true,
                         source: PackageSource::RustCrate,
                         install_dir: None,
+                        examples: Vec::new(),
                         rust_equivalent: None,
                     });
                 }
@@ -339,6 +355,7 @@ pub fn list_project_rust_deps(project_dir: &Path) -> Vec<PackageItem> {
                     installed: true,
                     source: PackageSource::RustCrate,
                     install_dir: None,
+                    examples: Vec::new(),
                     rust_equivalent: None,
                 });
             }
